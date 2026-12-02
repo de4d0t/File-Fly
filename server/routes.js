@@ -2,13 +2,10 @@ import express from 'express';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
-import { createRequire } from 'module';
+import { ZipArchive } from 'archiver';
 import { fileURLToPath } from 'url';
-
-const require = createRequire(import.meta.url);
-const archiver = require('archiver');
 import QRCode from 'qrcode';
-import { spawn, exec } from 'child_process';
+import { spawn } from 'child_process';
 import os from 'os';
 import {
   getPrimaryLocalIP,
@@ -19,6 +16,72 @@ import {
 
 export function createRouter(config, discovery, transferEngine, serverPort) {
   const router = express.Router();
+  const isWin = process.platform === 'win32';
+  const normCmp = (p) => {
+    const r = path.resolve(String(p || ''));
+    return isWin ? r.toLowerCase() : r;
+  };
+
+  const isLocalHostRequest = (req) => {
+    const rawAddr = (req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
+    const localAddrs = new Set([
+      '127.0.0.1',
+      '::1',
+      'localhost',
+      ...getLocalIPAddresses().map((a) => a.address),
+    ]);
+    return localAddrs.has(rawAddr);
+  };
+
+  const isPathInsideDir = (targetPath, baseDir) => {
+    if (!targetPath || !baseDir) return false;
+    const resolvedTarget = normCmp(targetPath);
+    const resolvedBase = normCmp(baseDir);
+    const sep = path.sep;
+    return resolvedTarget.startsWith(resolvedBase.endsWith(sep) ? resolvedBase : resolvedBase + sep);
+  };
+
+  const isAllowedTransferPath = (candidatePath) => {
+    if (!candidatePath || typeof candidatePath !== 'string') return false;
+    try {
+      const resolved = path.resolve(candidatePath);
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) return false;
+
+      const defaultDir = config.downloadsDir || path.join(os.homedir(), 'Downloads');
+      const transitBaseDir = path.join(os.tmpdir(), 'filefly_transit');
+
+      if (isPathInsideDir(resolved, defaultDir) || isPathInsideDir(resolved, transitBaseDir)) {
+        return true;
+      }
+
+      const targetCmp = normCmp(resolved);
+      for (const t of transferEngine.activeTransfers.values()) {
+        if (t?.savedPath && normCmp(t.savedPath) === targetCmp) return true;
+        if (Array.isArray(t?.files) && t.files.some((f) => f?.savedPath && normCmp(f.savedPath) === targetCmp)) {
+          return true;
+        }
+      }
+      for (const h of transferEngine.getHistory(false)) {
+        if (h?.savedPath && normCmp(h.savedPath) === targetCmp) return true;
+      }
+    } catch (_) {}
+    return false;
+  };
+
+  const buildContentDisposition = (dispositionType, rawFileName) => {
+    const clean = String(rawFileName || 'download').replace(/[\r\n\0]/g, '').trim() || 'download';
+    const ext = path.extname(clean).replace(/[^\x20-\x7E]/g, '').replace(/["\\]/g, '');
+    const baseAscii = path
+      .basename(clean, path.extname(clean))
+      .replace(/[^\x20-\x7E]/g, '_')
+      .replace(/["\\]/g, '_')
+      .trim() || 'file';
+    const asciiFallback = `${baseAscii}${ext}`;
+    const encodedUTF8 = encodeURIComponent(clean)
+      .replace(/['()]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+      .replace(/\*/g, '%2A');
+    return `${dispositionType}; filename="${asciiFallback}"; filename*=UTF-8''${encodedUTF8}`;
+  };
 
   // Temporary storage for incoming chunk streams
   const upload = multer({
@@ -53,9 +116,7 @@ export function createRouter(config, discovery, transferEngine, serverPort) {
    */
   router.get('/health', (req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    const clientIp = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').replace(/^.*:/, '');
-    const localIPs = ['127.0.0.1', 'localhost', ...getLocalIPAddresses().map((a) => a.address)];
-    const isHost = localIPs.includes(clientIp) || req.hostname === 'localhost' || req.hostname === '127.0.0.1';
+    const isHost = isLocalHostRequest(req);
     res.json({
       status: 'ok',
       id: config.id,
@@ -109,9 +170,12 @@ export function createRouter(config, discovery, transferEngine, serverPort) {
   });
 
   /**
-   * Toggle or Set Visibility
+   * Toggle or Set Visibility (Host only)
    */
   router.post('/visibility', (req, res) => {
+    if (!isLocalHostRequest(req)) {
+      return res.status(403).json({ error: 'Forbidden: Host access only' });
+    }
     const { visible } = req.body;
     const newVisibility = visible !== undefined ? Boolean(visible) : !config.visible;
     discovery.setVisibility(newVisibility);
@@ -125,9 +189,12 @@ export function createRouter(config, discovery, transferEngine, serverPort) {
   });
 
   /**
-   * Rename Device
+   * Rename Device (Host only)
    */
   router.post('/device-name', (req, res) => {
+    if (!isLocalHostRequest(req)) {
+      return res.status(403).json({ error: 'Forbidden: Host access only' });
+    }
     const { name } = req.body;
     if (!name || !name.trim()) {
       return res.status(400).json({ error: 'Name is required' });
@@ -355,23 +422,24 @@ export function createRouter(config, discovery, transferEngine, serverPort) {
       targetPath = historyItem?.savedPath;
     }
 
-    // Fallback 1: check query parameter filePath directly
+    // Fallback 1: check query parameter filePath strictly within allowed transfer directories
     if ((!targetPath || !fs.existsSync(targetPath)) && req.query?.filePath) {
-      if (fs.existsSync(req.query.filePath)) {
-        targetPath = req.query.filePath;
+      if (isAllowedTransferPath(req.query.filePath)) {
+        targetPath = path.resolve(req.query.filePath);
       }
     }
 
-    // Fallback 2: check default downloads directory with candidate name
+    // Fallback 2: check default downloads directory with sanitized candidate basename
     const defaultDir = config.downloadsDir || path.join(os.homedir(), 'Downloads');
     if (!targetPath || !fs.existsSync(targetPath)) {
-      const candidateName = req.query?.fileName || historyItem?.firstFileName || transfer?.files?.[Number(fileIndex)]?.name;
-      if (candidateName) {
+      const rawCandidate = req.query?.fileName || historyItem?.firstFileName || transfer?.files?.[Number(fileIndex)]?.name;
+      const candidateName = rawCandidate ? path.basename(String(rawCandidate)) : null;
+      if (candidateName && candidateName !== '.' && candidateName !== '..') {
         const candidate1 = path.join(defaultDir, candidateName);
         const candidate2 = path.join(defaultDir, 'FileFly', candidateName);
-        if (fs.existsSync(candidate1)) {
+        if (isAllowedTransferPath(candidate1)) {
           targetPath = candidate1;
-        } else if (fs.existsSync(candidate2)) {
+        } else if (isAllowedTransferPath(candidate2)) {
           targetPath = candidate2;
         }
       }
@@ -384,11 +452,12 @@ export function createRouter(config, discovery, transferEngine, serverPort) {
         if (fs.existsSync(transitDir)) {
           const transitFiles = fs.readdirSync(transitDir);
           if (transitFiles.length > 0) {
-            const candidateName = req.query?.fileName || historyItem?.firstFileName;
+            const rawCandidate = req.query?.fileName || historyItem?.firstFileName;
+            const candidateName = rawCandidate ? path.basename(String(rawCandidate)) : null;
             const matched = candidateName ? transitFiles.find((f) => f === candidateName) : transitFiles[0];
             if (matched) {
               const fullTransitPath = path.join(transitDir, matched);
-              if (fs.existsSync(fullTransitPath)) {
+              if (isAllowedTransferPath(fullTransitPath)) {
                 targetPath = fullTransitPath;
               }
             }
@@ -397,8 +466,8 @@ export function createRouter(config, discovery, transferEngine, serverPort) {
       } catch (_) {}
     }
 
-    if (targetPath && fs.existsSync(targetPath)) {
-      res.setHeader('Content-Disposition', 'inline');
+    if (targetPath && isAllowedTransferPath(targetPath)) {
+      res.setHeader('Content-Disposition', buildContentDisposition('inline', path.basename(targetPath)));
       res.setHeader('Cache-Control', 'public, max-age=86400');
       return res.sendFile(path.resolve(targetPath));
     }
@@ -423,23 +492,24 @@ export function createRouter(config, discovery, transferEngine, serverPort) {
       fileName = historyItem?.firstFileName || fileName;
     }
 
-    // Fallback 1: check query parameter filePath directly
+    // Fallback 1: check query parameter filePath strictly within allowed transfer directories
     if ((!filePath || !fs.existsSync(filePath)) && req.query?.filePath) {
-      if (fs.existsSync(req.query.filePath)) {
-        filePath = req.query.filePath;
+      if (isAllowedTransferPath(req.query.filePath)) {
+        filePath = path.resolve(req.query.filePath);
       }
     }
 
-    // Fallback 2: check default downloads directory with candidate name
+    // Fallback 2: check default downloads directory with sanitized candidate basename
     const defaultDir = config.downloadsDir || path.join(os.homedir(), 'Downloads');
     if (!filePath || !fs.existsSync(filePath)) {
-      const candidateName = req.query?.fileName || fileName || historyItem?.firstFileName;
-      if (candidateName) {
+      const rawCandidate = req.query?.fileName || fileName || historyItem?.firstFileName;
+      const candidateName = rawCandidate ? path.basename(String(rawCandidate)) : null;
+      if (candidateName && candidateName !== '.' && candidateName !== '..') {
         const candidate1 = path.join(defaultDir, candidateName);
         const candidate2 = path.join(defaultDir, 'FileFly', candidateName);
-        if (fs.existsSync(candidate1)) {
+        if (isAllowedTransferPath(candidate1)) {
           filePath = candidate1;
-        } else if (fs.existsSync(candidate2)) {
+        } else if (isAllowedTransferPath(candidate2)) {
           filePath = candidate2;
         }
       }
@@ -452,11 +522,12 @@ export function createRouter(config, discovery, transferEngine, serverPort) {
         if (fs.existsSync(transitDir)) {
           const transitFiles = fs.readdirSync(transitDir);
           if (transitFiles.length > 0) {
-            const candidateName = req.query?.fileName || fileName || historyItem?.firstFileName;
+            const rawCandidate = req.query?.fileName || fileName || historyItem?.firstFileName;
+            const candidateName = rawCandidate ? path.basename(String(rawCandidate)) : null;
             const matched = candidateName ? transitFiles.find((f) => f === candidateName) : transitFiles[0];
             if (matched) {
               const fullTransitPath = path.join(transitDir, matched);
-              if (fs.existsSync(fullTransitPath)) {
+              if (isAllowedTransferPath(fullTransitPath)) {
                 filePath = fullTransitPath;
               }
             }
@@ -465,10 +536,9 @@ export function createRouter(config, discovery, transferEngine, serverPort) {
       } catch (_) {}
     }
 
-    if (filePath && fs.existsSync(filePath)) {
+    if (filePath && isAllowedTransferPath(filePath)) {
       const safeName = fileName || req.query?.fileName || path.basename(filePath);
-      const encodedName = encodeURIComponent(safeName);
-      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"; filename*=UTF-8''${encodedName}`);
+      res.setHeader('Content-Disposition', buildContentDisposition('attachment', safeName));
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
 
       res.sendFile(path.resolve(filePath), (err) => {
@@ -499,7 +569,7 @@ export function createRouter(config, discovery, transferEngine, serverPort) {
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', `attachment; filename="${zipFileName}"; filename*=UTF-8''${encodeURIComponent(zipFileName)}`);
 
-    const archive = archiver('zip', { zlib: { level: 5 } });
+    const archive = new ZipArchive({ zlib: { level: 5 } });
     archive.on('error', (err) => {
       console.error('Archive error:', err);
       if (!res.headersSent) res.status(500).send({ error: err.message });
@@ -592,12 +662,10 @@ export function createRouter(config, discovery, transferEngine, serverPort) {
 
   router.get('/history', (req, res) => {
     const clientId = req.query?.clientId;
-    const clientIp = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').replace(/^.*:/, '');
-    const localIPs = ['127.0.0.1', 'localhost', ...getLocalIPAddresses().map((a) => a.address)];
-    const isHost = localIPs.includes(clientIp) || req.hostname === 'localhost' || req.hostname === '127.0.0.1';
+    const isHost = isLocalHostRequest(req);
 
     let historyList = transferEngine.getHistory();
-    if (clientId) {
+    if (clientId && !isHost) {
       historyList = historyList.filter((h) => h.senderId === clientId || h.recipientId === clientId);
     } else if (isHost) {
       // Strict privacy: host ONLY sees transfers where host was an involved party (sender or recipient)
@@ -624,16 +692,22 @@ export function createRouter(config, discovery, transferEngine, serverPort) {
   });
 
   router.post('/history/clear', (req, res) => {
+    if (!isLocalHostRequest(req)) {
+      return res.status(403).json({ error: 'Forbidden: Remote clients manage their own private local history' });
+    }
     transferEngine.clearHistory();
-    transferEngine.notifyUI('HISTORY_CLEARED', {}, null);
+    transferEngine.notifyUI('HISTORY_CLEARED', {}, [config.id, 'host']);
     res.json({ success: true });
   });
 
   router.post('/history/delete/:id', (req, res) => {
+    if (!isLocalHostRequest(req)) {
+      return res.status(403).json({ error: 'Forbidden: Remote clients manage their own private local history' });
+    }
     const { id } = req.params;
     if (id) {
       transferEngine.deleteHistoryItem(id);
-      transferEngine.notifyUI('HISTORY_ITEM_DELETED', { id }, null);
+      transferEngine.notifyUI('HISTORY_ITEM_DELETED', { id }, [config.id, 'host']);
     }
     res.json({ success: true, id });
   });
@@ -642,10 +716,14 @@ export function createRouter(config, discovery, transferEngine, serverPort) {
    * Direct download for FileFly Desktop Application (if available) or redirect to PWA
    */
   router.get('/download-app/windows', (req, res) => {
+    const rootDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
     const searchDirs = [
+      path.join(process.cwd(), 'dist-app'),
+      path.resolve('dist-app'),
+      path.join(rootDir, 'dist-app'),
       path.join(process.cwd(), 'release'),
       path.resolve('release'),
-      path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'release'),
+      path.join(rootDir, 'release'),
     ];
 
     for (const dir of searchDirs) {
@@ -654,7 +732,7 @@ export function createRouter(config, discovery, transferEngine, serverPort) {
         const zipFile = files.find((f) => f.toLowerCase().endsWith('.zip'));
         const portableFile = files.find((f) => (f.toLowerCase().includes('portable') || !f.toLowerCase().includes('setup')) && f.toLowerCase().endsWith('.exe') && !f.includes('.blockmap'));
         const fallbackExe = files.find((f) => f.toLowerCase().endsWith('.exe') && !f.includes('.blockmap'));
-        const targetFile = portableFile || fallbackExe || zipFile;
+        const targetFile = zipFile || portableFile || fallbackExe;
 
         if (targetFile) {
           return res.download(path.join(dir, targetFile), targetFile);
@@ -667,56 +745,72 @@ export function createRouter(config, discovery, transferEngine, serverPort) {
   });
 
   /**
-   * Open / Launch / Play Received File in Default OS Application
+   * Open / Launch / Play Received File in Default OS Application (Host only)
    */
   router.post('/open-file', (req, res) => {
+    if (!isLocalHostRequest(req)) {
+      return res.status(403).json({ error: 'Forbidden: Host access only' });
+    }
+
     const { transferId, filePath, fileName } = req.body || {};
-    let targetPath = filePath;
+    let targetPath = null;
 
     if (transferId) {
       const transfer = transferEngine.getTransfer(transferId);
       if (transfer?.isTransit) {
         return res.status(403).json({ error: 'Access denied: Private peer-to-peer transfer' });
       }
-      targetPath = transfer?.files?.[0]?.savedPath;
+      targetPath = transfer?.files?.[0]?.savedPath || null;
       if (!targetPath) {
         const historyItem = transferEngine.getHistory().find((h) => h.id === transferId);
-        targetPath = historyItem?.savedPath;
+        targetPath = historyItem?.savedPath || null;
       }
+    }
+
+    if (!targetPath && filePath && isAllowedTransferPath(filePath)) {
+      targetPath = path.resolve(filePath);
     }
 
     const defaultDir = config.downloadsDir || path.join(os.homedir(), 'Downloads');
+    const safeFileName = fileName ? path.basename(String(fileName)) : null;
 
-    if (!targetPath && fileName) {
-      targetPath = path.join(defaultDir, fileName);
+    if ((!targetPath || !fs.existsSync(targetPath)) && safeFileName && safeFileName !== '.' && safeFileName !== '..') {
+      const candidate1 = path.join(defaultDir, safeFileName);
+      const candidate2 = path.join(defaultDir, 'FileFly', safeFileName);
+      if (isAllowedTransferPath(candidate1)) {
+        targetPath = candidate1;
+      } else if (isAllowedTransferPath(candidate2)) {
+        targetPath = candidate2;
+      }
     }
 
-    if (!targetPath || !fs.existsSync(targetPath)) {
-      // Fallback: check in default downloads directory
-      if (fileName && fs.existsSync(path.join(defaultDir, fileName))) {
-        targetPath = path.join(defaultDir, fileName);
-      } else {
-        return res.status(404).json({ error: 'File not found on disk' });
-      }
+    if (!targetPath || !isAllowedTransferPath(targetPath)) {
+      return res.status(404).json({ error: 'File not found on disk' });
     }
 
     try {
       const osType = getDeviceOS();
+      const norm = path.resolve(targetPath);
+
       if (osType === 'windows') {
-        const norm = path.normalize(targetPath);
-        exec(`cmd.exe /c start "" "${norm}"`, (err) => {
-          if (err) {
-            const escaped = norm.replace(/'/g, "''");
-            exec(`powershell -NoProfile -Command "Start-Process -LiteralPath '${escaped}'"`);
-          }
-        });
+        const child = spawn(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', 'Start-Process -LiteralPath $env:FF_TARGET'],
+          { env: { ...process.env, FF_TARGET: norm }, detached: true, stdio: 'ignore', windowsHide: true }
+        );
+        child.on('error', () => {});
+        child.unref();
       } else if (osType === 'mac') {
-        exec(`open "${targetPath}"`);
+        const child = spawn('open', [norm], { detached: true, stdio: 'ignore' });
+        child.on('error', () => {});
+        child.unref();
       } else if (osType === 'linux') {
-        exec(`xdg-open "${targetPath}"`);
+        const child = spawn('xdg-open', [norm], { detached: true, stdio: 'ignore' });
+        child.on('error', () => {});
+        child.unref();
       }
 
-      res.json({ success: true, opened: targetPath });
+      res.json({ success: true, opened: norm });
     } catch (err) {
       console.error('[OpenFile Error]:', err);
       res.status(500).json({ error: err.message });
@@ -724,93 +818,76 @@ export function createRouter(config, discovery, transferEngine, serverPort) {
   });
 
   /**
-   * Open the folder containing the file in OS File Explorer (Windows Explorer, Finder, etc.)
+   * Open the folder containing the file in OS File Explorer (Host only)
    */
   router.post('/open-folder', (req, res) => {
+    if (!isLocalHostRequest(req)) {
+      return res.status(403).json({ error: 'Forbidden: Host access only' });
+    }
+
     const { transferId, filePath, fileName } = req.body || {};
-    let targetPath = filePath;
+    let targetPath = null;
 
     if (transferId) {
       const transfer = transferEngine.getTransfer(transferId);
       if (transfer?.isTransit) {
         return res.status(403).json({ error: 'Access denied: Private peer-to-peer transfer' });
       }
-      targetPath = transfer?.files?.[0]?.savedPath;
+      targetPath = transfer?.files?.[0]?.savedPath || null;
       if (!targetPath) {
         const historyItem = transferEngine.getHistory().find((h) => h.id === transferId);
-        targetPath = historyItem?.savedPath;
+        targetPath = historyItem?.savedPath || null;
       }
     }
 
-    const defaultDir = config.downloadsDir || path.join(os.homedir(), 'Downloads');
-
-    if (!targetPath && fileName) {
-      targetPath = path.join(defaultDir, fileName);
+    if (!targetPath && filePath && isAllowedTransferPath(filePath)) {
+      targetPath = path.resolve(filePath);
     }
 
-    let folderPath = defaultDir;
+    const defaultDir = config.downloadsDir || path.join(os.homedir(), 'Downloads');
+    const safeFileName = fileName ? path.basename(String(fileName)) : null;
+
+    if ((!targetPath || !fs.existsSync(targetPath)) && safeFileName && safeFileName !== '.' && safeFileName !== '..') {
+      const candidate1 = path.join(defaultDir, safeFileName);
+      const candidate2 = path.join(defaultDir, 'FileFly', safeFileName);
+      if (isAllowedTransferPath(candidate1)) {
+        targetPath = candidate1;
+      } else if (isAllowedTransferPath(candidate2)) {
+        targetPath = candidate2;
+      }
+    }
+
+    let folderPath = path.resolve(defaultDir);
     let fileExists = false;
 
-    if (targetPath && fs.existsSync(targetPath)) {
+    if (targetPath && isAllowedTransferPath(targetPath)) {
       fileExists = true;
+      targetPath = path.resolve(targetPath);
       folderPath = path.dirname(targetPath);
-    } else if (fileName && fs.existsSync(path.join(defaultDir, fileName))) {
-      targetPath = path.join(defaultDir, fileName);
-      fileExists = true;
-      folderPath = defaultDir;
     }
 
     try {
       const osType = getDeviceOS();
       if (osType === 'windows') {
-        if (fileExists && targetPath) {
-          const norm = path.normalize(targetPath);
-          exec(`explorer.exe /select,"${norm}"`);
-        } else {
-          const norm = path.normalize(folderPath);
-          exec(`explorer.exe "${norm}"`);
-        }
+        const args = fileExists && targetPath ? [`/select,${targetPath}`] : [folderPath];
+        const child = spawn('explorer.exe', args, { detached: true, stdio: 'ignore' });
+        child.on('error', () => {});
+        child.unref();
       } else if (osType === 'mac') {
-        if (fileExists && targetPath) {
-          exec(`open -R "${targetPath}"`);
-        } else {
-          exec(`open "${folderPath}"`);
-        }
+        const args = fileExists && targetPath ? ['-R', targetPath] : [folderPath];
+        const child = spawn('open', args, { detached: true, stdio: 'ignore' });
+        child.on('error', () => {});
+        child.unref();
       } else if (osType === 'linux') {
-        exec(`xdg-open "${folderPath}"`);
+        const child = spawn('xdg-open', [folderPath], { detached: true, stdio: 'ignore' });
+        child.on('error', () => {});
+        child.unref();
       }
 
       res.json({ success: true, folder: folderPath, selectedFile: fileExists ? targetPath : null });
     } catch (err) {
       console.error('[OpenFolder Error]:', err);
       res.status(500).json({ error: err.message });
-    }
-  });
-
-  /**
-   * Generate QR Code for Mobile Quick Connect
-   */
-  router.get('/qr', async (req, res) => {
-    const localIP = getPrimaryLocalIP();
-    const connectUrl = `http://${localIP}:${serverPort}`;
-
-    try {
-      const qrDataUrl = await QRCode.toDataURL(connectUrl, {
-        margin: 2,
-        width: 280,
-        color: {
-          dark: '#0f172a',
-          light: '#ffffff',
-        },
-      });
-
-      res.json({
-        url: connectUrl,
-        qrDataUrl,
-        port: serverPort,
-      });
-    } catch (err) {
-      res.status(500).json({ error: 'Failed to generate QR code' });
     }
   });
 

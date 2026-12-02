@@ -6,6 +6,9 @@
 const STORAGE_KEY = 'filefly_custom_server';
 export const DEFAULT_PORT = 53316;
 
+// Runtime server override (activated when auto-discovery switches to a new host IP)
+let runtimeServerUrl = null;
+
 /**
  * Formats and normalizes a host or full URL to a clean base URL: http://host:port
  */
@@ -37,16 +40,21 @@ export function normalizeServerUrl(rawInput) {
 export function getServerBaseUrl() {
   if (typeof window === 'undefined') return `http://127.0.0.1:${DEFAULT_PORT}`;
 
+  // 1. Honor live runtime override set by auto-discovery when server IP changes
+  if (runtimeServerUrl) {
+    return runtimeServerUrl;
+  }
+
   const host = window.location.hostname;
   const currentPort = window.location.port;
 
-  // If the page is loaded directly from a live FileFly server (not Vite port 5173)
+  // 2. If loaded directly from a live FileFly server (not Vite dev server 5173)
   if (host && currentPort !== '5173') {
     const port = currentPort || DEFAULT_PORT;
     return `${window.location.protocol}//${host}:${port}`;
   }
 
-  // If running on Vite dev server (5173) or offline PWA, check saved custom server
+  // 3. If running on Vite dev server (5173) or offline shell, check saved custom server
   const custom = localStorage.getItem(STORAGE_KEY);
   if (custom) {
     const normalized = normalizeServerUrl(custom);
@@ -77,8 +85,13 @@ export function getSocketUrl() {
  */
 export function setServerBaseUrl(url) {
   const normalized = normalizeServerUrl(url);
-  if (normalized && typeof window !== 'undefined') {
-    localStorage.setItem(STORAGE_KEY, normalized);
+  if (normalized) {
+    runtimeServerUrl = normalized;
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem(STORAGE_KEY, normalized);
+      } catch (_) {}
+    }
     return normalized;
   }
   return null;
@@ -88,8 +101,11 @@ export function setServerBaseUrl(url) {
  * Clears custom saved server URL
  */
 export function clearServerBaseUrl() {
+  runtimeServerUrl = null;
   if (typeof window !== 'undefined') {
-    localStorage.removeItem(STORAGE_KEY);
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch (_) {}
   }
 }
 
@@ -184,6 +200,8 @@ export async function detectLocalDeviceIP() {
  * Resolves with the found server { ok: true, url, data } or null if aborted/none found
  */
 export async function scanLocalNetworkForServer(onProgress = () => {}, abortSignal = null) {
+  const reportProgress = typeof onProgress === 'function' ? onProgress : () => {};
+
   // 1. Try local hostname first (Fast mDNS resolution for iOS / Mac / Windows)
   // and common default hotspot gateways
   const candidates = [
@@ -215,7 +233,7 @@ export async function scanLocalNetworkForServer(onProgress = () => {}, abortSign
   // Fast check across candidates
   for (const host of candidates) {
     if (abortSignal?.aborted) return null;
-    onProgress({ status: 'checking_host', target: host });
+    reportProgress({ status: 'checking_host', target: host });
 
     const result = await checkServerHealth(`http://${host}:${DEFAULT_PORT}`, 600);
     if (result && result.ok) {
@@ -232,7 +250,7 @@ export async function scanLocalNetworkForServer(onProgress = () => {}, abortSign
         const gatewayCandidates = [`${subnet}.1`, `${subnet}.254`, `${subnet}.100`, `${subnet}.2`];
         for (const gw of gatewayCandidates) {
           if (abortSignal?.aborted) return null;
-          onProgress({ status: 'checking_host', target: gw });
+          reportProgress({ status: 'checking_host', target: gw });
           const res = await checkServerHealth(`http://${gw}:${DEFAULT_PORT}`, 400);
           if (res && res.ok) {
             return res;

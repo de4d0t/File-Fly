@@ -183,9 +183,19 @@ export default function HistoryModal() {
       .then((r) => r.json())
       .then((data) => {
         if (data.history && Array.isArray(data.history)) {
+          let deletedIds = new Set();
+          if (!isHostMachine && typeof window !== 'undefined') {
+            try {
+              const rawDel = localStorage.getItem('filefly_deleted_history_ids');
+              const parsedDel = rawDel ? JSON.parse(rawDel) : [];
+              if (Array.isArray(parsedDel)) deletedIds = new Set(parsedDel);
+            } catch (_) {}
+          }
+
           const seen = new Set();
           const unique = data.history.filter((item) => {
             if (!item || !item.id || seen.has(item.id)) return false;
+            if (!isHostMachine && deletedIds.has(item.id)) return false;
             seen.add(item.id);
             return true;
           });
@@ -269,8 +279,20 @@ export default function HistoryModal() {
               </div>
             </div>
 
-            {/* Header Close Action */}
-            <div className="flex items-center" dir="ltr">
+            {/* Header Actions: Clear All + Close */}
+            <div className="flex items-center gap-2 shrink-0" dir="rtl">
+              {history.length > 0 && (
+                <button
+                  type="button"
+                  onClick={clearHistory}
+                  className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 h-8 sm:h-9 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 hover:text-rose-200 border border-rose-500/25 hover:border-rose-500/45 text-xs font-semibold transition-all active:scale-95 shadow-sm"
+                  title="مسح سجل النقل بالكامل"
+                >
+                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>مسح الكل</span>
+                </button>
+              )}
+
               {/* Close Button */}
               <button
                 onClick={() => setIsHistoryModalOpen(false)}

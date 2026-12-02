@@ -31,15 +31,29 @@ if (process.platform === 'win32') {
 
 let mainWindow = null;
 
-function createWindow() {
-  const icoPath = path.join(__dirname, '..', 'public', 'icon.ico');
-  const pngPath = path.join(__dirname, '..', 'public', 'icon-512.png');
-  let windowIcon = null;
-  if (fs.existsSync(icoPath)) {
-    windowIcon = nativeImage.createFromPath(icoPath);
-  } else if (fs.existsSync(pngPath)) {
-    windowIcon = nativeImage.createFromPath(pngPath);
+function resolveAssetPath(relPath) {
+  const packedPath = path.join(__dirname, '..', relPath);
+  const unpackedPath = packedPath.replace('app.asar', 'app.asar.unpacked');
+  if (unpackedPath !== packedPath && fs.existsSync(unpackedPath)) {
+    return unpackedPath;
   }
+  return packedPath;
+}
+
+function getAppIcon() {
+  const icoPath = resolveAssetPath(path.join('public', 'icon.ico'));
+  const pngPath = resolveAssetPath(path.join('public', 'icon-512.png'));
+  if (fs.existsSync(icoPath)) {
+    return nativeImage.createFromPath(icoPath);
+  }
+  if (fs.existsSync(pngPath)) {
+    return nativeImage.createFromPath(pngPath);
+  }
+  return null;
+}
+
+function createWindow() {
+  const windowIcon = getAppIcon();
 
   mainWindow = new BrowserWindow({
     width: 580,
@@ -69,13 +83,19 @@ function createWindow() {
     console.warn(`[LOAD FAILED] Code ${errorCode}: ${errorDescription} (${validatedURL})`);
   });
 
-  // By default, load production server on port 53316. Only load Vite 5173 if explicitly in VITE_DEV mode
-  const isViteDev = process.env.VITE_DEV === '1' || process.env.ELECTRON_DEV === '1';
+  // By default, load production server on port 53316. Load Vite 5173 when in dev mode
+  const isViteDev =
+    process.env.VITE_DEV === '1' ||
+    process.env.ELECTRON_DEV === '1' ||
+    process.argv.includes('--dev');
   const startUrl = isViteDev ? 'http://localhost:5173' : 'http://localhost:53316';
 
   const loadApp = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
     mainWindow.loadURL(startUrl).catch(() => {
-      setTimeout(loadApp, 400);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        setTimeout(loadApp, 400);
+      }
     });
   };
   loadApp();
@@ -173,21 +193,8 @@ ipcMain.on('ondragstart', (event, filePath) => {
     }
   }
 
-  try {
-    fs.appendFileSync(path.join(__dirname, 'renderer.log'), `[DRAG] filePath=${filePath} resolved=${targetPath} exists=${fs.existsSync(targetPath || '')}\n`);
-  } catch (_) {}
-
   if (targetPath && fs.existsSync(targetPath)) {
-    const icoPath = path.join(__dirname, '..', 'public', 'icon.ico');
-    const pngPath = path.join(__dirname, '..', 'public', 'icon-512.png');
-    let dragIcon = null;
-    if (fs.existsSync(icoPath)) {
-      dragIcon = nativeImage.createFromPath(icoPath);
-    } else if (fs.existsSync(pngPath)) {
-      dragIcon = nativeImage.createFromPath(pngPath);
-    } else {
-      dragIcon = nativeImage.createEmpty();
-    }
+    let dragIcon = getAppIcon() || nativeImage.createEmpty();
 
     if (dragIcon && !dragIcon.isEmpty()) {
       try {
@@ -200,9 +207,8 @@ ipcMain.on('ondragstart', (event, filePath) => {
         file: path.resolve(targetPath),
         icon: dragIcon,
       });
-      fs.appendFileSync(path.join(__dirname, 'renderer.log'), `[DRAG SUCCESS] started dragging ${targetPath}\n`);
     } catch (err) {
-      fs.appendFileSync(path.join(__dirname, 'renderer.log'), `[DRAG ERROR] ${err.message}\n`);
+      console.warn('[Electron Drag Error]:', err.message);
     }
   }
 });

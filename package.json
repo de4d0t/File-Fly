@@ -9,8 +9,9 @@
     "dev:vite": "vite",
     "dev": "concurrently -k \"npm run dev:server\" \"npm run dev:vite\"",
     "build": "vite build",
-    "build:exe": "vite build && electron-builder --win",
-    "electron:dev": "concurrently -k \"npm run dev:server\" \"vite\" \"wait-on tcp:5173 && electron .\"",
+    "build:exe": "vite build && electron-builder --win --dir && node scripts/pack-zip.js",
+    "build:zip": "npm run build:exe",
+    "electron:dev": "concurrently -k \"npm run dev:server\" \"vite\" \"wait-on tcp:5173 && electron . --dev\"",
     "start": "node server/index.js",
     "version:set": "node scripts/sync-version.js",
     "version": "node scripts/sync-version.js"
@@ -18,11 +19,35 @@
   "build": {
     "appId": "com.filefly.app",
     "productName": "FileFly",
+    "copyright": "Copyright © 2026 Ahmed Al-Jaberi",
     "directories": {
       "output": "dist-app"
     },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "public/**/*",
+      "server/**/*",
+      "package.json",
+      "!node_modules/lucide-react/**/*",
+      "!node_modules/react/**/*",
+      "!node_modules/react-dom/**/*"
+    ],
+    "asarUnpack": [
+      "public/icon.ico",
+      "public/icon-512.png"
+    ],
     "win": {
-      "target": "portable"
+      "target": [
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "public/icon.ico",
+      "legalTrademarks": "FileFly"
     }
   },
   "keywords": [
@@ -32,7 +57,10 @@
     "wifi-transfer",
     "cross-platform"
   ],
-  "author": "FileFly Team",
+  "author": {
+    "name": "Ahmed Al-Jaberi",
+    "url": "https://github.com/De4d0t/File-Fly"
+  },
   "license": "MIT",
   "dependencies": {
     "archiver": "^8.0.0",

@@ -33,7 +33,7 @@ export default function ServerOfflineModal() {
         abortControllerRef.current = new AbortController();
 
         try {
-          const found = await scanLocalNetworkForServer(null, abortControllerRef.current.signal);
+          const found = await scanLocalNetworkForServer(undefined, abortControllerRef.current.signal);
 
           if (found && found.ok && isMounted) {
             updateActiveServer(found.url);

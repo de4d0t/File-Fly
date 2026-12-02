@@ -230,9 +230,9 @@ wss.on('connection', (ws, req) => {
           clientMeta.lastSeen = Date.now();
         }
 
-        // Keep peer active even when running in background!
-        // Peer will only be removed when the user actually closes/deletes the tab/window (ws close or UNREGISTER_PEER).
-        if (clientId && clientId !== config.id && !clientMeta?.isLocalHost) {
+        // Keep peer active even when running in background, while respecting stealth mode (visible === false)
+        // Peer will only be removed when the user actually closes/deletes the tab/window (ws close or UNREGISTER_PEER) or hides visibility.
+        if (clientId && clientId !== config.id && !clientMeta?.isLocalHost && clientMeta?.visible !== false) {
           discovery.addOrUpdatePeer({
             id: clientId,
             name: clientMeta?.name || 'Device',

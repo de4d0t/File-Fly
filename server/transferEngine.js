@@ -66,13 +66,30 @@ export class TransferEngine {
   }
 
   getSafeFilePath(targetDir, originalName) {
-    const parsed = path.parse(originalName);
-    let candidate = path.join(targetDir, originalName);
+    const resolvedBase = path.resolve(targetDir);
+    const fallbackName = `file_${Date.now()}`;
+    const rawStr = String(originalName || fallbackName).replace(/\0/g, '').replace(/\\/g, '/');
+
+    // Sanitize path segments and strip traversal ('..', '.') or invalid Windows filename chars
+    const safeSegments = rawStr
+      .split('/')
+      .map((seg) => seg.replace(/[<>:"|?*\x00-\x1F]/g, '_').trim())
+      .filter((seg) => seg && seg !== '.' && seg !== '..');
+
+    const safeRelPath = safeSegments.length > 0 ? path.join(...safeSegments) : fallbackName;
+    let candidate = path.resolve(resolvedBase, safeRelPath);
+
+    // Guarantee candidate stays strictly inside targetDir
+    if (candidate !== resolvedBase && !candidate.startsWith(resolvedBase + path.sep)) {
+      candidate = path.resolve(resolvedBase, path.basename(safeRelPath) || fallbackName);
+    }
+
+    const parsed = path.parse(candidate);
     let counter = 1;
 
     while (fs.existsSync(candidate)) {
       const newName = `${parsed.name} (${counter})${parsed.ext}`;
-      candidate = path.join(targetDir, newName);
+      candidate = path.join(parsed.dir, newName);
       counter++;
     }
 

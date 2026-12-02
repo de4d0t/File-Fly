@@ -107,10 +107,17 @@ export function FileFlyProvider({ children }) {
 
     let savedName = localStorage.getItem('filefly_device_name');
     
-    // Automatically upgrade generic legacy names or previous Arabic names to clean English names
-    const hasArabic = /[\u0600-\u06FF]/.test(savedName || '');
-    const isGenericLegacy = !savedName || hasArabic ||
-      (!isHostMachine && (savedName === 'PC' || savedName === 'main computer' || savedName === 'Device'));
+    // Automatically upgrade generic legacy placeholder names while preserving user-chosen Arabic or English names
+    const LEGACY_GENERIC_NAMES = new Set([
+      'PC',
+      'main computer',
+      'Device',
+      'My Device',
+      'جهازي',
+      'جهاز غير معروف',
+      'حاسوب / هاتف',
+    ]);
+    const isGenericLegacy = !savedName || (!isHostMachine && LEGACY_GENERIC_NAMES.has(savedName.trim()));
 
     if (savedName && !isGenericLegacy) {
       const cleanName = shortenDeviceName(savedName);
@@ -177,16 +184,44 @@ export function FileFlyProvider({ children }) {
     });
   };
 
+  const getDeletedHistoryIds = () => {
+    if (typeof window === 'undefined') return new Set();
+    try {
+      const raw = localStorage.getItem('filefly_deleted_history_ids');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return new Set(Array.isArray(parsed) ? parsed : []);
+    } catch (_) {
+      return new Set();
+    }
+  };
+
+  const recordDeletedHistoryIds = (ids = []) => {
+    if (typeof window === 'undefined' || !ids.length) return;
+    try {
+      const set = getDeletedHistoryIds();
+      ids.forEach((id) => {
+        if (id) set.add(id);
+      });
+      const trimmed = Array.from(set).slice(-200);
+      localStorage.setItem('filefly_deleted_history_ids', JSON.stringify(trimmed));
+    } catch (_) {}
+  };
+
   const clearHistory = async () => {
+    const currentItems = history || [];
     setHistory([]);
     if (typeof window !== 'undefined') {
       try {
         localStorage.removeItem('filefly_client_history');
       } catch (_) {}
     }
-    try {
-      await apiFetch('/api/history/clear', { method: 'POST' });
-    } catch (_) {}
+    if (isHostMachine || myDeviceRef.current?.isHost) {
+      try {
+        await apiFetch('/api/history/clear', { method: 'POST' });
+      } catch (_) {}
+    } else {
+      recordDeletedHistoryIds(currentItems.map((h) => h?.id).filter(Boolean));
+    }
   };
 
   const deleteHistoryItem = async (itemId) => {
@@ -200,9 +235,13 @@ export function FileFlyProvider({ children }) {
       }
       return updated;
     });
-    try {
-      await apiFetch(`/api/history/delete/${encodeURIComponent(itemId)}`, { method: 'POST' });
-    } catch (_) {}
+    if (isHostMachine || myDeviceRef.current?.isHost) {
+      try {
+        await apiFetch(`/api/history/delete/${encodeURIComponent(itemId)}`, { method: 'POST' });
+      } catch (_) {}
+    } else {
+      recordDeletedHistoryIds([itemId]);
+    }
   };
   const [isScanning, setIsScanning] = useState(false);
   const [isRadarActive, setIsRadarActive] = useState(true);
@@ -504,14 +543,18 @@ export function FileFlyProvider({ children }) {
 
     const unsubClientHistory = socketService.on('CLIENT_HISTORY', (clientHistory) => {
       if (Array.isArray(clientHistory) && clientHistory.length > 0) {
+        const deletedIds = getDeletedHistoryIds();
+        const filteredIncoming = clientHistory.filter((item) => item?.id && !deletedIds.has(item.id));
+        if (filteredIncoming.length === 0) return;
+
         setHistory((prev) => {
           const map = new Map();
           // Keep previous items
           [...(prev || [])].forEach((item) => {
-            if (item?.id) map.set(item.id, item);
+            if (item?.id && !deletedIds.has(item.id)) map.set(item.id, item);
           });
           // Merge newly received clientHistory on top (with latest disk existence status)
-          clientHistory.forEach((item) => {
+          filteredIncoming.forEach((item) => {
             if (item?.id) {
               const existing = map.get(item.id) || {};
               map.set(item.id, { ...existing, ...item });
@@ -668,11 +711,12 @@ export function FileFlyProvider({ children }) {
     const unsubProgress = socketService.on('TRANSFER_PROGRESS', (progress) => {
       setActiveTransfer((prev) => {
         // STRICT ISOLATION: Ignore if this device is not involved in this transfer
+        const currentMyId = myDeviceRef.current?.id;
         const isMyTransfer = 
           prev?.id === progress.id ||
-          progress.senderId === myDevice?.id ||
-          progress.recipientId === myDevice?.id ||
-          (isHostMachine && (progress.recipientId === 'host' || progress.recipientId === hostDeviceRef.current?.id || progress.recipientId === myDevice?.id));
+          (currentMyId && progress.senderId === currentMyId) ||
+          (currentMyId && progress.recipientId === currentMyId) ||
+          (isHostMachine && (progress.recipientId === 'host' || progress.recipientId === hostDeviceRef.current?.id || progress.recipientId === currentMyId));
 
         if (!isMyTransfer) {
           return prev;
@@ -743,7 +787,7 @@ export function FileFlyProvider({ children }) {
       const isIncomingTransfer = Boolean(
         transfer.direction === 'incoming' || 
         isRecipient || 
-        activeTransfer?.direction === 'incoming'
+        activeTransferRef.current?.direction === 'incoming'
       );
 
       setActiveTransfer((prev) => {
@@ -952,7 +996,7 @@ export function FileFlyProvider({ children }) {
 
   // Refresh discovered peers list
   const refreshPeers = () => {
-    toggleRadar();
+    socketService.send('REFRESH_PEERS');
   };
 
   // Accept or decline incoming transfer (supports partial accepted files)
@@ -1187,6 +1231,9 @@ export function FileFlyProvider({ children }) {
           setActiveTransfer((curr) => (curr?.status === 'completed' ? null : curr));
         }, 7000);
       } catch (err) {
+        if (cancelledTransfersRef.current.has(batchId)) {
+          return;
+        }
         playDeclinedSound();
         console.error('Sequential transfer failed:', err);
         setActiveTransfer((prev) => ({
@@ -1349,6 +1396,9 @@ export function FileFlyProvider({ children }) {
           }, 6000);
         },
         (err) => {
+          if (cancelledTransfersRef.current.has(transferId)) {
+            return;
+          }
           playDeclinedSound();
           console.error('Upload failed:', err);
           setActiveTransfer((prev) => {
@@ -1381,14 +1431,20 @@ export function FileFlyProvider({ children }) {
 
   // Cancel in-progress transfer
   const cancelActiveTransfer = () => {
+    const current = activeTransferRef.current || activeTransfer;
     // If transfer is already completed, only dismiss locally; do not abort on server!
-    if (activeTransfer?.status === 'completed') {
+    if (current?.status === 'completed') {
       setActiveTransfer(null);
       return;
     }
 
-    const transferId = activeTransfer?.id;
-    const targetBaseUrl = activeTransfer?.targetBaseUrl;
+    const transferId = current?.id;
+    const batchId = current?.batch?.batchId;
+    const targetBaseUrl = current?.targetBaseUrl;
+
+    if (batchId) {
+      cancelledTransfersRef.current.add(batchId);
+    }
 
     if (transferId) {
       cancelledTransfersRef.current.add(transferId);

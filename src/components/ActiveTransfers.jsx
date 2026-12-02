@@ -27,6 +27,7 @@ import {
   GripVertical
 } from 'lucide-react';
 import { useFileFly } from '../context/FileFlyContext.jsx';
+import { getServerBaseUrl } from '../services/serverDiscovery.js';
 import { formatBytes, formatSpeed, calculateETA } from '../utils/formatters.js';
 
 export default function ActiveTransfers() {
@@ -82,6 +83,7 @@ export default function ActiveTransfers() {
   useEffect(() => {
     if (isCompleted && isIncoming && !isServerHost && transferId && !autoDownloadedRef.current) {
       autoDownloadedRef.current = true;
+      const baseUrl = getServerBaseUrl();
       try {
         const files = activeTransfer?.files || [];
         if (files.length > 1) {
@@ -90,7 +92,7 @@ export default function ActiveTransfers() {
             setTimeout(() => {
               const targetFileName = file.name || `file_${index}`;
               const link = document.createElement('a');
-              link.href = `/api/transfer/download/${transferId}/${index}`;
+              link.href = `${baseUrl}/api/transfer/download/${transferId}/${index}`;
               link.setAttribute('download', targetFileName);
               link.style.display = 'none';
               document.body.appendChild(link);
@@ -103,7 +105,7 @@ export default function ActiveTransfers() {
         } else {
           const targetFileName = files[0]?.name || firstFileName || 'file';
           const link = document.createElement('a');
-          link.href = `/api/transfer/download/${transferId}/0`;
+          link.href = `${baseUrl}/api/transfer/download/${transferId}/0`;
           link.setAttribute('download', targetFileName);
           link.style.display = 'none';
           document.body.appendChild(link);
@@ -166,10 +168,11 @@ export default function ActiveTransfers() {
 
   // Download all files sequentially
   const handleDownloadAll = () => {
+    const baseUrl = getServerBaseUrl();
     const filesList = activeTransfer?.files || [];
     if (filesList.length === 0) {
       const link = document.createElement('a');
-      link.href = `/api/transfer/download/${activeTransfer.id}/0`;
+      link.href = `${baseUrl}/api/transfer/download/${activeTransfer.id}/0`;
       link.download = activeTransfer.firstFileName || 'file';
       document.body.appendChild(link);
       link.click();
@@ -180,7 +183,7 @@ export default function ActiveTransfers() {
     filesList.forEach((file, index) => {
       setTimeout(() => {
         const link = document.createElement('a');
-        link.href = `/api/transfer/download/${activeTransfer.id}/${index}`;
+        link.href = `${baseUrl}/api/transfer/download/${activeTransfer.id}/${index}`;
         link.download = file.name || `file_${index}`;
         document.body.appendChild(link);
         link.click();
@@ -318,7 +321,7 @@ export default function ActiveTransfers() {
                         } else {
                           try {
                             const fileIndex = idx !== undefined ? idx : 0;
-                            const downloadUrl = `/api/transfer/download/${activeTransfer.id}/${fileIndex}`;
+                            const downloadUrl = `${getServerBaseUrl()}/api/transfer/download/${activeTransfer.id}/${fileIndex}`;
                             const fullUrl = new URL(downloadUrl, window.location.origin).href;
                             const mime = file.type || 'application/octet-stream';
                             const name = file.name || activeTransfer.firstFileName || 'file';
@@ -359,7 +362,7 @@ export default function ActiveTransfers() {
                         </div>
                       ) : (
                         <a
-                          href={`/api/transfer/download/${activeTransfer.id}/${idx}`}
+                          href={`${getServerBaseUrl()}/api/transfer/download/${activeTransfer.id}/${idx}`}
                           download={file.name || `file_${idx}`}
                           className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-400 text-[11px] font-semibold shrink-0 transition-colors"
                           title="انقر لتنزيل أو فتح هذا الملف"

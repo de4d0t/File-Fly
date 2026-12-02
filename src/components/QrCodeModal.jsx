@@ -13,7 +13,7 @@ import QRCode from 'qrcode';
 import { useFileFly } from '../context/FileFlyContext.jsx';
 
 export default function QrCodeModal() {
-  const { isQrModalOpen, setIsQrModalOpen, myDevice, peers, pendingIncomingRequest } = useFileFly();
+  const { isQrModalOpen, setIsQrModalOpen, myDevice, peers, pendingIncomingRequest, apiFetch } = useFileFly();
   const [qrData, setQrData] = useState({ url: '', qrDataUrl: '', port: '' });
   const [copiedKey, setCopiedKey] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -49,7 +49,7 @@ export default function QrCodeModal() {
     let targetUrl = `http://${hostIp}:${port}`;
 
     try {
-      const res = await fetch('/api/qr');
+      const res = await apiFetch('/api/qr');
       if (res.ok) {
         const data = await res.json();
         if (data && data.qrDataUrl) {
@@ -74,7 +74,7 @@ export default function QrCodeModal() {
       });
     }
     setLoading(false);
-  }, [myDevice.ip, myDevice.port]);
+  }, [myDevice.ip, myDevice.port, apiFetch]);
 
   useEffect(() => {
     if (isQrModalOpen) {
