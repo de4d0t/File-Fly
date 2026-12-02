@@ -106,6 +106,8 @@ export default function QrCodeModal() {
   if (!isQrModalOpen) return null;
 
   const currentUrl = qrData.url || `http://${myDevice.ip}:${myDevice.port || 53316}`;
+  const activePort = qrData.port || myDevice.port || 53316;
+  const shortUrl = `http://fly.local:${activePort}`;
 
   const handleCopy = (text, key) => {
     if (text) {
@@ -174,9 +176,13 @@ export default function QrCodeModal() {
           )}
         </div>
 
-        {/* Direct IP Link & Copy Button */}
-        <div className="mb-3.5">
-          <div className="flex items-center gap-2 p-1.5 px-3 rounded-xl bg-slate-900 border border-slate-800">
+        {/* Direct IP & Short Domain Links */}
+        <div className="mb-3.5 space-y-2">
+          {/* Primary Direct IP Link */}
+          <div className="flex items-center gap-2 p-1.5 px-3 rounded-xl bg-slate-900 border border-slate-800" dir="ltr">
+            <span className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded-md bg-sky-500/15 text-sky-300 border border-sky-500/25 shrink-0">
+              IP
+            </span>
             <span className="text-xs text-sky-400 font-mono flex-1 text-center truncate select-all">
               {currentUrl}
             </span>
@@ -184,9 +190,31 @@ export default function QrCodeModal() {
             <button
               onClick={() => handleCopy(currentUrl, 'ip')}
               className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition-colors shrink-0 active:scale-95"
-              title="نسخ الرابط"
+              title="نسخ رابط الـ IP"
             >
               {copiedKey === 'ip' ? (
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+            </button>
+          </div>
+
+          {/* Short mDNS Local Link */}
+          <div className="flex items-center gap-2 p-1.5 px-3 rounded-xl bg-slate-900/80 border border-slate-800/80" dir="ltr">
+            <span className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/25 shrink-0">
+              SHORT
+            </span>
+            <span className="text-xs text-emerald-300 font-mono flex-1 text-center truncate select-all">
+              {shortUrl}
+            </span>
+
+            <button
+              onClick={() => handleCopy(shortUrl, 'short')}
+              className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition-colors shrink-0 active:scale-95"
+              title="نسخ الرابط المختصر"
+            >
+              {copiedKey === 'short' ? (
                 <Check className="w-3.5 h-3.5 text-emerald-400" />
               ) : (
                 <Copy className="w-3.5 h-3.5" />

@@ -12,16 +12,22 @@ process.on('unhandledRejection', (err) => {
   console.error('[Electron Main Rejection]', err);
 });
 
-// Start background Express/WebSocket server automatically
-try {
-  const serverScript = path.join(__dirname, '..', 'server', 'index.js');
-  if (fs.existsSync(serverScript)) {
-    import(pathToFileURL(serverScript).href).catch((err) => {
-      console.warn('[FileFly Backend] Server notice:', err?.message || err);
-    });
+// Prevent multiple instances from fighting over port 53316 / mDNS 5353
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  // Start background Express/WebSocket server automatically
+  try {
+    const serverScript = path.join(__dirname, '..', 'server', 'index.js');
+    if (fs.existsSync(serverScript)) {
+      import(pathToFileURL(serverScript).href).catch((err) => {
+        console.warn('[FileFly Backend] Server notice:', err?.message || err);
+      });
+    }
+  } catch (err) {
+    console.error('[FileFly Backend] Import failed:', err);
   }
-} catch (err) {
-  console.error('[FileFly Backend] Import failed:', err);
 }
 
 // Register standard Windows App ID so Taskbar icon and notifications group properly
@@ -220,15 +226,24 @@ ipcMain.on('notify', (event, { title, body }) => {
   }
 });
 
-app.whenReady().then(() => {
-  createWindow();
-
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
+if (gotSingleInstanceLock) {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
     }
   });
-});
+
+  app.whenReady().then(() => {
+    createWindow();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createWindow();
+      }
+    });
+  });
+}
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {

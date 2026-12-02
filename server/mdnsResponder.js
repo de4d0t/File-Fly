@@ -118,6 +118,11 @@ export class MdnsResponder {
 
     this.socket.on('message', (msg, rinfo) => {
       try {
+        if (!msg || msg.length < 12) return;
+        // Ignore DNS responses (QR bit set); respond only to queries
+        const flags = msg.readUInt16BE(2);
+        if ((flags & 0x8000) !== 0) return;
+
         const queryNames = extractQuestionNames(msg);
         const myIP = getPrimaryLocalIP();
 
@@ -128,23 +133,24 @@ export class MdnsResponder {
 
           if (matched && myIP && myIP !== '127.0.0.1') {
             const txId = msg.readUInt16BE(0);
-            const responsePacket = buildAResponse(matched, myIP, txId);
+            const multicastResponse = buildAResponse(matched, myIP, 0);
 
-            // Multicast reply back to 224.0.0.251:5353
+            // Multicast reply back to 224.0.0.251:5353 (RFC 6762: txId = 0)
             this.socket.send(
-              responsePacket,
+              multicastResponse,
               0,
-              responsePacket.length,
+              multicastResponse.length,
               MDNS_PORT,
               MDNS_MULTICAST_ADDR
             );
 
             // Also unicast reply directly to querying device for maximum reliability
             if (rinfo.port && rinfo.address) {
+              const unicastResponse = txId === 0 ? multicastResponse : buildAResponse(matched, myIP, txId);
               this.socket.send(
-                responsePacket,
+                unicastResponse,
                 0,
-                responsePacket.length,
+                unicastResponse.length,
                 rinfo.port,
                 rinfo.address
               );
