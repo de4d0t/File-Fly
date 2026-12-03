@@ -1,13 +1,17 @@
+import { useState, useEffect, useCallback } from 'react';
 import { 
   Zap, 
   QrCode, 
   Minus, 
   X,
   DownloadCloud,
-  History
+  History,
+  RefreshCw,
+  ArrowUpCircle
 } from 'lucide-react';
 import { useFileFly } from '../context/FileFlyContext.jsx';
 import packageJson from '../../package.json';
+import UpdateModal from './UpdateModal.jsx';
 
 export default function Header() {
   const { 
@@ -21,6 +25,36 @@ export default function Header() {
   } = useFileFly();
 
   const isDesktop = typeof window !== 'undefined' && Boolean(window.fileflyDesktop);
+  const [updateInfo, setUpdateInfo] = useState(null);
+  const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
+  const [isUpdateModalOpen, setIsUpdateModalOpen] = useState(false);
+
+  const checkForUpdates = useCallback(async (openModal = false) => {
+    if (!window.fileflyDesktop?.checkForUpdates) return;
+    if (openModal) setIsUpdateModalOpen(true);
+    setIsCheckingUpdate(true);
+    try {
+      const info = await window.fileflyDesktop.checkForUpdates();
+      setUpdateInfo(info);
+    } catch (_) {
+      setUpdateInfo({ ok: false, offline: true, available: false, currentVersion: packageJson.version });
+    } finally {
+      setIsCheckingUpdate(false);
+    }
+  }, []);
+
+  // Silent background update check on desktop launch (zero impact when offline)
+  useEffect(() => {
+    if (!isDesktop || !window.fileflyDesktop?.checkForUpdates) return;
+    const timer = setTimeout(() => {
+      window.fileflyDesktop.checkForUpdates()
+        .then((info) => {
+          if (info?.ok) setUpdateInfo(info);
+        })
+        .catch(() => {});
+    }, 4000);
+    return () => clearTimeout(timer);
+  }, [isDesktop]);
 
   const getInstallButtonInfo = () => {
     if (typeof navigator === 'undefined') return { label: 'تثبيت التطبيق', shortLabel: 'تثبيت' };
@@ -59,6 +93,27 @@ export default function Header() {
             <Zap className="w-3.5 h-3.5 text-sky-400 fill-sky-400" />
             <span className="font-semibold text-slate-200">FileFly Server</span>
             <span className="text-[10px] text-slate-500 font-mono">v{packageJson.version}</span>
+
+            {updateInfo?.available ? (
+              <button
+                type="button"
+                onClick={() => setIsUpdateModalOpen(true)}
+                className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 text-[10px] font-bold transition-all active:scale-95"
+                title={`تحديث جديد متوفر v${updateInfo.latestVersion} - انقر للتحديث`}
+              >
+                <ArrowUpCircle className="w-3 h-3 animate-pulse" />
+                <span>Update v{updateInfo.latestVersion}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => checkForUpdates(true)}
+                className="p-1 hover:bg-slate-800 rounded text-slate-500 hover:text-sky-400 transition-colors"
+                title="التحقق من وجود تحديثات"
+              >
+                <RefreshCw className={`w-3 h-3 ${isCheckingUpdate ? 'animate-spin text-sky-400' : ''}`} />
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-1 app-no-drag">
@@ -152,6 +207,16 @@ export default function Header() {
 
         </div>
       </div>
+
+      {isDesktop && (
+        <UpdateModal
+          isOpen={isUpdateModalOpen}
+          onClose={() => setIsUpdateModalOpen(false)}
+          updateInfo={updateInfo}
+          checking={isCheckingUpdate}
+          onRecheck={() => checkForUpdates(true)}
+        />
+      )}
     </header>
   );
 }
