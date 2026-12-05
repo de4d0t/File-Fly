@@ -1,5 +1,5 @@
 // FileFly Service Worker with dynamic asset caching
-const CACHE_NAME = 'filefly-shell-v42';
+const CACHE_NAME = 'filefly-shell-v44';
 const STATIC_ASSETS = [
   '/',
   '/manifest.json',
@@ -41,9 +41,10 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
-  // Never cache API requests, WebSocket, or non-GET requests
+  // Never cache API requests, transfer streams, WebSocket, or non-GET requests
   if (
     url.pathname.startsWith('/api') ||
+    url.pathname.startsWith('/transfer') ||
     url.pathname.startsWith('/ws') ||
     event.request.method !== 'GET'
   ) {

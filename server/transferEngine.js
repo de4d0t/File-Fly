@@ -59,7 +59,18 @@ export class TransferEngine {
       });
       this.history = deduped;
       const trimmed = deduped.slice(0, 100);
-      fs.writeFileSync(HISTORY_FILE, JSON.stringify(trimmed, null, 2), 'utf8');
+      const historyDir = path.dirname(HISTORY_FILE);
+      if (!fs.existsSync(historyDir)) {
+        fs.mkdirSync(historyDir, { recursive: true });
+      }
+      const tempFile = `${HISTORY_FILE}.tmp`;
+      const serialized = JSON.stringify(trimmed, null, 2);
+      try {
+        fs.writeFileSync(tempFile, serialized, 'utf8');
+        fs.renameSync(tempFile, HISTORY_FILE);
+      } catch (_) {
+        fs.writeFileSync(HISTORY_FILE, serialized, 'utf8');
+      }
     } catch (e) {
       console.error('Error saving history:', e);
     }
@@ -153,6 +164,7 @@ export class TransferEngine {
     this.sweeperInterval = setInterval(() => {
       this.sweepStaleTransitFiles();
     }, 10 * 60 * 1000);
+    this.sweeperInterval.unref?.();
 
     // Register process exit cleanup
     const cleanExit = () => {
@@ -167,6 +179,18 @@ export class TransferEngine {
     process.once('exit', cleanExit);
   }
 
+  stop() {
+    if (this.sweeperInterval) {
+      clearInterval(this.sweeperInterval);
+      this.sweeperInterval = null;
+    }
+    try {
+      if (fs.existsSync(TRANSIT_BASE_DIR)) {
+        fs.rmSync(TRANSIT_BASE_DIR, { recursive: true, force: true });
+      }
+    } catch (_) {}
+  }
+
   sweepStaleTransitFiles() {
     try {
       if (!fs.existsSync(TRANSIT_BASE_DIR)) return;
@@ -174,7 +198,7 @@ export class TransferEngine {
       const entries = fs.readdirSync(TRANSIT_BASE_DIR);
       for (const entry of entries) {
         const activeTransfer = this.activeTransfers.get(entry);
-        if (activeTransfer && activeTransfer.status !== 'completed' && activeTransfer.status !== 'declined' && activeTransfer.status !== 'cancelled') {
+        if (activeTransfer && !['completed', 'declined', 'cancelled'].includes(activeTransfer.status)) {
           continue;
         }
 
@@ -182,7 +206,9 @@ export class TransferEngine {
         try {
           const stats = fs.statSync(fullPath);
           const ageMs = now - stats.mtimeMs;
-          if (ageMs > 10 * 60 * 1000 || (activeTransfer && ['completed', 'declined', 'cancelled'].includes(activeTransfer.status))) {
+          const isAborted = activeTransfer && ['declined', 'cancelled'].includes(activeTransfer.status);
+          const isExpiredCompleted = activeTransfer?.status === 'completed' && ageMs > 3 * 60 * 1000;
+          if (ageMs > 10 * 60 * 1000 || isAborted || isExpiredCompleted) {
             fs.rmSync(fullPath, { recursive: true, force: true });
             console.log(`[FileFly Transit] Swept stale transit folder: ${entry}`);
           }
@@ -250,6 +276,8 @@ export class TransferEngine {
       isTransit,
       transitDir,
       downloadedIndices: new Set(),
+      senderRequestIP: sender.requestIP || sender.ip || null,
+      senderIsHost: Boolean(sender.isHost),
       sender: {
         id: sender.id,
         name: sender.name,
@@ -271,6 +299,7 @@ export class TransferEngine {
         completed: false,
         savedPath: null,
       })),
+      tempPaths: new Set(),
       totalBytes,
       bytesTransferred: 0,
       status: 'pending', // pending -> accepted -> transferring -> completed | declined | cancelled
@@ -298,6 +327,9 @@ export class TransferEngine {
   respondToTransfer(transferId, decision, responderId, acceptedFileNames = null) {
     const transfer = this.activeTransfers.get(transferId);
     if (!transfer) return { error: 'Transfer not found' };
+    if (transfer.status !== 'pending') {
+      return { success: transfer.status === 'accepted', status: transfer.status, transferId };
+    }
 
     const targetIds = [transfer.sender.id, transfer.recipient.id];
     if (transfer.isHostRecipient || transfer.sender.id === this.config.id) {
@@ -310,7 +342,12 @@ export class TransferEngine {
       transfer.lastSpeedTime = Date.now();
 
       if (Array.isArray(acceptedFileNames) && acceptedFileNames.length > 0) {
-        transfer.files = transfer.files.filter((f) => acceptedFileNames.includes(f.name));
+        const hasRelMatches = transfer.files.some((f) => f.relativePath && acceptedFileNames.includes(f.relativePath));
+        transfer.files = transfer.files.filter((f) =>
+          hasRelMatches
+            ? acceptedFileNames.includes(f.relativePath || f.name)
+            : acceptedFileNames.includes(f.name) || acceptedFileNames.includes(f.relativePath)
+        );
         transfer.totalBytes = transfer.files.reduce((acc, f) => acc + (f.size || 0), 0);
         transfer.acceptedFileNames = acceptedFileNames;
       }
@@ -329,7 +366,7 @@ export class TransferEngine {
       this.notifyUI('TRANSFER_DECLINED', transfer, targetIds);
       setTimeout(() => {
         this.activeTransfers.delete(transferId);
-      }, 15000);
+      }, 15000).unref?.();
       return { success: true, status: 'declined', transferId };
     }
   }
@@ -345,10 +382,16 @@ export class TransferEngine {
       transfer.status = 'transferring';
     }
 
-    transfer.bytesTransferred += chunkBytes;
+    if (transfer.totalBytes > 0) {
+      transfer.bytesTransferred = Math.min(transfer.totalBytes, transfer.bytesTransferred + chunkBytes);
+    } else {
+      transfer.bytesTransferred += chunkBytes;
+    }
     const file = transfer.files[fileIndex];
     if (file) {
-      file.bytesReceived += chunkBytes;
+      file.bytesReceived = file.size > 0
+        ? Math.min(file.size, file.bytesReceived + chunkBytes)
+        : file.bytesReceived + chunkBytes;
     }
 
     const now = Date.now();
@@ -361,6 +404,8 @@ export class TransferEngine {
 
       const progressData = {
         id: transfer.id,
+        senderId: transfer.sender.id,
+        recipientId: transfer.recipient.id,
         bytesTransferred: transfer.bytesTransferred,
         totalBytes: transfer.totalBytes,
         speedBps: transfer.speedBps,
@@ -380,14 +425,63 @@ export class TransferEngine {
     }
   }
 
-  completeFile(transferId, fileIndex, savedPath = null) {
+  registerTempFile(transferId, filePath) {
+    const transfer = this.activeTransfers.get(transferId);
+    if (transfer && filePath) {
+      if (!transfer.tempPaths) transfer.tempPaths = new Set();
+      transfer.tempPaths.add(filePath);
+    }
+  }
+
+  cleanupIncompleteFiles(transfer) {
+    if (!transfer || transfer.status === 'completed') return;
+    const candidates = new Set();
+    if (transfer.tempPaths) {
+      for (const p of transfer.tempPaths) {
+        if (p) candidates.add(p);
+      }
+    }
+    if (Array.isArray(transfer.files)) {
+      for (const f of transfer.files) {
+        if (f && !f.completed && f.savedPath) {
+          candidates.add(f.savedPath);
+        }
+      }
+    }
+    for (const filePath of candidates) {
+      try {
+        // Check if any file in transfer already completed with this exact path
+        const isCompletedFile = Array.isArray(transfer.files) && transfer.files.some((f) => f.completed && f.savedPath === filePath);
+        if (!isCompletedFile && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+          fs.unlinkSync(filePath);
+          console.log(`[FileFly Cleanup] Removed incomplete file: ${filePath}`);
+        }
+      } catch (_) {}
+    }
+  }
+
+  completeFile(transferId, fileIndex, savedPath = null, originalRelName = null) {
     const transfer = this.activeTransfers.get(transferId);
     if (!transfer) return;
 
-    const file = transfer.files[fileIndex];
+    let file = null;
+    if (originalRelName) {
+      const normalizedOrig = String(originalRelName).replace(/\\/g, '/');
+      file =
+        transfer.files.find(
+          (f) => !f.completed && ((f.relativePath || '').replace(/\\/g, '/') === normalizedOrig || f.name === normalizedOrig)
+        ) || null;
+    }
+    if (!file) {
+      file = transfer.files[fileIndex] || transfer.files.find((f) => !f.completed) || null;
+    }
+
     if (file) {
       file.completed = true;
       file.savedPath = savedPath;
+    }
+    if (savedPath && transfer.tempPaths) {
+      transfer.tempPaths.delete(savedPath);
     }
 
     const allCompleted = transfer.files.every((f) => f.completed);
@@ -408,15 +502,24 @@ export class TransferEngine {
     transfer.bytesTransferred = transfer.totalBytes;
     transfer.savedPath = transfer.files[0]?.savedPath || null;
 
+    const persistentSavedPath = transfer.isTransit ? null : (transfer.savedPath || transfer.files?.[0]?.savedPath || null);
+
     const historyItem = {
       id: transfer.id,
       senderId: transfer.sender?.id || null,
       recipientId: transfer.recipient?.id || null,
       senderName: transfer.sender.name,
       recipientName: transfer.recipient.name,
+      isTransit: Boolean(transfer.isTransit),
+      isHostRecipient: Boolean(transfer.isHostRecipient),
       filesCount: transfer.files.length,
       firstFileName: transfer.files[0]?.name || 'ملف',
-      savedPath: transfer.savedPath || transfer.files?.[0]?.savedPath || null,
+      savedPath: persistentSavedPath,
+      files: transfer.files.map((f) => ({
+        name: f.name,
+        size: f.size,
+        savedPath: transfer.isTransit ? null : f.savedPath || null,
+      })),
       totalBytes: transfer.totalBytes,
       completedAt: Date.now(),
       durationSec: Math.max(1, Math.round((transfer.endTime - (transfer.startTime || transfer.createdAt)) / 1000)),
@@ -445,16 +548,17 @@ export class TransferEngine {
 
     this.notifyUI('TRANSFER_COMPLETED', { ...transfer, historyItem, savedPath: transfer.isHostRecipient ? transfer.savedPath : null }, targetIds);
 
-    // If transit transfer: Fallback safety timeout (3 mins) to wipe files if recipient never downloads
+    // If transit transfer: keep activeTransfer available for the full 3-minute download window before wiping
     if (transfer.isTransit) {
       setTimeout(() => {
         this.cleanupTransitFiles(transferId);
-      }, 3 * 60 * 1000);
+        this.activeTransfers.delete(transferId);
+      }, 3.5 * 60 * 1000).unref?.();
+    } else {
+      setTimeout(() => {
+        this.activeTransfers.delete(transferId);
+      }, 60000).unref?.();
     }
-
-    setTimeout(() => {
-      this.activeTransfers.delete(transferId);
-    }, 60000);
   }
 
   cancelTransfer(transferId, reason = 'User cancelled') {
@@ -467,6 +571,7 @@ export class TransferEngine {
     transfer.status = 'cancelled';
     transfer.cancelReason = reason;
 
+    this.cleanupIncompleteFiles(transfer);
     if (transfer.isTransit) {
       this.cleanupTransitFiles(transferId);
     }
@@ -484,8 +589,12 @@ export class TransferEngine {
     const transfer = this.activeTransfers.get(transferId);
     if (!transfer) return { error: 'Transfer not found' };
 
-    // Filter out the requested file
-    transfer.files = (transfer.files || []).filter((f) => f.name !== fileName);
+    // Filter out the requested file (prefer exact relativePath match for folders with duplicate names)
+    const files = transfer.files || [];
+    const hasExactRel = files.some((f) => f.relativePath && f.relativePath === fileName);
+    transfer.files = hasExactRel
+      ? files.filter((f) => f.relativePath !== fileName)
+      : files.filter((f) => f.name !== fileName);
     transfer.totalBytes = transfer.files.reduce((acc, f) => acc + (f.size || 0), 0);
 
     if (transfer.files.length === 0) {
@@ -506,29 +615,62 @@ export class TransferEngine {
     return this.activeTransfers.get(transferId);
   }
 
-  checkFileExistsOnDisk(item) {
-    if (!item) return false;
+  buildDirectoryLookupSnapshot() {
     const defaultDir = this.config?.downloadsDir || path.join(os.homedir(), 'Downloads');
+    const subDir = path.join(defaultDir, 'FileFly');
+    const cleanStr = (s) => (s || '').replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '').trim();
+
+    const exactFiles = new Set();
+    const normalizedDefaultFiles = new Set();
+
+    try {
+      if (fs.existsSync(defaultDir)) {
+        const dirFiles = fs.readdirSync(defaultDir);
+        for (const df of dirFiles) {
+          exactFiles.add(path.join(defaultDir, df));
+          const cleanDf = cleanStr(df).normalize('NFC').toLowerCase();
+          if (cleanDf) normalizedDefaultFiles.add(cleanDf);
+        }
+      }
+    } catch (_) {}
+
+    try {
+      if (fs.existsSync(subDir)) {
+        const subFiles = fs.readdirSync(subDir);
+        for (const sf of subFiles) {
+          exactFiles.add(path.join(subDir, sf));
+          const cleanSf = cleanStr(sf).normalize('NFC').toLowerCase();
+          if (cleanSf) normalizedDefaultFiles.add(cleanSf);
+        }
+      }
+    } catch (_) {}
+
+    return { defaultDir, subDir, exactFiles, normalizedDefaultFiles, cleanStr };
+  }
+
+  checkFileExistsOnDisk(item, snapshot = null) {
+    if (!item) return false;
+    const snap = snapshot || this.buildDirectoryLookupSnapshot();
+    const { defaultDir, subDir, exactFiles, normalizedDefaultFiles, cleanStr } = snap;
+
+    const pathExists = (p) => {
+      if (!p) return false;
+      if (exactFiles.has(p)) return true;
+      try {
+        if (fs.existsSync(p)) return true;
+        if (fs.existsSync(p.normalize('NFC'))) return true;
+        if (fs.existsSync(p.normalize('NFD'))) return true;
+      } catch (_) {}
+      return false;
+    };
 
     // 1. Direct savedPath check
-    if (item.savedPath) {
-      try {
-        if (fs.existsSync(item.savedPath)) return true;
-        if (fs.existsSync(item.savedPath.normalize('NFC'))) return true;
-        if (fs.existsSync(item.savedPath.normalize('NFD'))) return true;
-      } catch (_) {}
-    }
+    if (pathExists(item.savedPath)) return true;
 
     // 2. Check files array if present
     if (Array.isArray(item.files)) {
       for (const f of item.files) {
-        if (f?.savedPath) {
-          try {
-            if (fs.existsSync(f.savedPath)) return true;
-            if (fs.existsSync(f.savedPath.normalize('NFC'))) return true;
-            if (fs.existsSync(f.savedPath.normalize('NFD'))) return true;
-          } catch (_) {}
-        }
+        if (pathExists(f?.savedPath)) return true;
       }
     }
 
@@ -546,42 +688,70 @@ export class TransferEngine {
       } catch (_) {}
     }
 
-    const cleanStr = (s) => (s || '').replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '').trim();
-
-    // Check candidate paths in Downloads and Downloads/FileFly
     for (const n of names) {
       if (!n) continue;
-      try {
-        if (fs.existsSync(path.join(defaultDir, n))) return true;
-        if (fs.existsSync(path.join(defaultDir, 'FileFly', n))) return true;
-      } catch (_) {}
-    }
-
-    // Scan defaultDir with Unicode bidirectional marks stripped and NFC normalized
-    try {
-      if (fs.existsSync(defaultDir)) {
-        const dirFiles = fs.readdirSync(defaultDir);
-        const targetCleanNames = names.map(cleanStr).filter(Boolean).map((n) => n.normalize('NFC').toLowerCase());
-        for (const df of dirFiles) {
-          const cleanDf = cleanStr(df).normalize('NFC').toLowerCase();
-          if (targetCleanNames.includes(cleanDf)) return true;
-        }
+      if (exactFiles.has(path.join(defaultDir, n)) || exactFiles.has(path.join(subDir, n))) {
+        return true;
       }
-    } catch (_) {}
+      const cleanName = cleanStr(n).normalize('NFC').toLowerCase();
+      if (cleanName && normalizedDefaultFiles.has(cleanName)) {
+        return true;
+      }
+    }
 
     return false;
   }
 
-  getHistory(enriched = true) {
-    if (!enriched) return this.history || [];
-    return (this.history || []).map((item) => {
-      const exists = this.checkFileExistsOnDisk(item);
+  enrichHistoryItems(items = [], isHostViewer = true) {
+    if (!Array.isArray(items) || items.length === 0) return [];
+    const snapshot = this.buildDirectoryLookupSnapshot();
+    const hostId = this.config?.id;
+    return items.map((item) => {
+      const isHostOutgoing = Boolean(
+        item.isTransit ||
+          (hostId && item.senderId === hostId && item.recipientId && item.recipientId !== hostId && item.recipientId !== 'host')
+      );
+
+      // Remote clients or host-outgoing (transit) items are not stored in the host's Downloads dir,
+      // so never falsely cross them out as deleted.
+      if (!isHostViewer || isHostOutgoing) {
+        return {
+          ...item,
+          savedPath: isHostOutgoing ? null : item.savedPath,
+          fileExists: false,
+          isDeleted: false,
+        };
+      }
+
+      const exists = this.checkFileExistsOnDisk(item, snapshot);
       return {
         ...item,
         fileExists: exists,
         isDeleted: !exists,
       };
     });
+  }
+
+  getHistory(enriched = true) {
+    const base = this.history || [];
+    if (!enriched) return base;
+    return this.enrichHistoryItems(base, true);
+  }
+
+  getHistoryForParty(partyId, isHost = false, enriched = true) {
+    const hostId = this.config?.id;
+    const raw = this.history || [];
+    const filtered = raw.filter((h) => {
+      if (!h) return false;
+      if (isHost) {
+        return h.senderId === hostId || h.recipientId === hostId || h.recipientId === 'host';
+      }
+      if (partyId) {
+        return h.senderId === partyId || h.recipientId === partyId;
+      }
+      return false;
+    });
+    return enriched ? this.enrichHistoryItems(filtered, isHost) : filtered;
   }
 
   clearHistory() {

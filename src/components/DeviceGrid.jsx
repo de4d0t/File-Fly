@@ -1,9 +1,8 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Eye,
   EyeOff,
   Edit2,
-  WifiOff,
   RotateCw,
 } from 'lucide-react';
 import { useFileFly } from '../context/FileFlyContext.jsx';
@@ -373,6 +372,23 @@ export default function DeviceGrid() {
   const isVisible = myDevice?.visible !== false
   const isHostWifiOff = isHostMachine && (!myDevice?.ip || myDevice?.ip === '127.0.0.1');
   const isDisconnected = (!isHostMachine && !isOnline) || isHostWifiOff;
+
+  // Prevent browser default navigation when dropping files anywhere on the window (registered once)
+  useEffect(() => {
+    const handleWindowDragOver = (e) => {
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    };
+    const handleWindowDrop = (e) => {
+      e.preventDefault();
+    };
+    window.addEventListener('dragover', handleWindowDragOver);
+    window.addEventListener('drop', handleWindowDrop);
+    return () => {
+      window.removeEventListener('dragover', handleWindowDragOver);
+      window.removeEventListener('drop', handleWindowDrop);
+    };
+  }, []);
 
   // Debounce the disconnected UI state so fast page refreshes (F5) don't flash OFFLINE
   const [showDisconnected, setShowDisconnected] = useState(false);

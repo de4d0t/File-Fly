@@ -84,15 +84,21 @@ class SocketClient {
 
       this.ws.onclose = () => {
         this.stopHeartbeat();
+        const wasConnected = this.isConnected;
         this.isConnected = false;
-        this.emit('connection_change', false);
+        if (wasConnected) {
+          this.emit('connection_change', false);
+        }
         this.scheduleReconnect();
       };
 
       this.ws.onerror = () => {
         this.stopHeartbeat();
+        const wasConnected = this.isConnected;
         this.isConnected = false;
-        this.emit('connection_change', false);
+        if (wasConnected) {
+          this.emit('connection_change', false);
+        }
         this.scheduleReconnect();
       };
     } catch (err) {
@@ -107,7 +113,7 @@ class SocketClient {
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
         // Only check dead connection if page is visible (background tabs are throttled by mobile OS)
         const isVisible = typeof document === 'undefined' || document.visibilityState === 'visible';
-        if (isVisible && Date.now() - this.lastPong > 10000) {
+        if (isVisible && Date.now() - this.lastPong > 18000) {
           this.stopHeartbeat();
           this.isConnected = false;
           this.emit('connection_change', false);
@@ -123,11 +129,13 @@ class SocketClient {
         } catch (_) {}
       } else {
         this.stopHeartbeat();
-        this.isConnected = false;
-        this.emit('connection_change', false);
+        if (this.isConnected) {
+          this.isConnected = false;
+          this.emit('connection_change', false);
+        }
         this.scheduleReconnect();
       }
-    }, 2000);
+    }, 5000);
   }
 
   stopHeartbeat() {

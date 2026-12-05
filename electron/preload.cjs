@@ -10,8 +10,9 @@ contextBridge.exposeInMainWorld('fileflyDesktop', {
   
   // Window controls
   minimizeWindow: () => ipcRenderer.send('window:minimize'),
-  maximizeWindow: () => ipcRenderer.send('window:maximize'),
+  revealWindow: () => ipcRenderer.send('window:reveal'),
   closeWindow: () => ipcRenderer.send('window:close'),
+  quitApp: () => ipcRenderer.send('window:quit'),
   
   // OS Integrations
   openFile: (filePath) => ipcRenderer.invoke('shell:openFile', filePath),

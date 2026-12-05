@@ -18,7 +18,8 @@ import {
   Laptop,
   Monitor,
   FolderOpen,
-  GripVertical
+  GripVertical,
+  Search
 } from 'lucide-react';
 import { useFileFly } from '../context/FileFlyContext.jsx';
 import { getServerBaseUrl } from '../services/serverDiscovery.js';
@@ -96,7 +97,7 @@ function getFileVisuals(filename = '') {
       border: 'border-emerald-500/30 group-hover:border-emerald-500/50',
       iconColor: 'text-emerald-400',
       tagBg: 'bg-slate-950/95 text-emerald-300 border-emerald-500/40',
-      glow: 'group-hover:shadow-[0_0_24px_rgba(168,85,247,0.2)]',
+      glow: 'group-hover:shadow-[0_0_24px_rgba(16,185,129,0.2)]',
     };
   }
   return {
@@ -128,6 +129,7 @@ export default function HistoryModal() {
     setIsHistoryModalOpen, 
     history, 
     setHistory,
+    mergeClientHistory,
     isHostMachine, 
     isMobileClient,
     clearHistory,
@@ -139,6 +141,8 @@ export default function HistoryModal() {
   } = useFileFly();
 
   const [failedImages, setFailedImages] = useState(() => new Set());
+  const [searchQuery, setSearchQuery] = useState('');
+  const [directionFilter, setDirectionFilter] = useState('all'); // 'all' | 'incoming' | 'outgoing'
 
   const handleDragStart = (e, item) => {
     if (isMobileClient || item.isDeleted || item.fileExists === false) {
@@ -199,27 +203,32 @@ export default function HistoryModal() {
             seen.add(item.id);
             return true;
           });
-          if (isHostMachine || unique.length > 0) {
+          if (isHostMachine) {
             setHistory(unique);
             if (typeof window !== 'undefined') {
               try {
                 localStorage.setItem('filefly_client_history', JSON.stringify(unique));
               } catch (_) {}
             }
+          } else if (unique.length > 0) {
+            // Merge server records with local P2P phone-to-phone history so transit items are never wiped
+            mergeClientHistory(unique);
           }
         }
       })
       .catch(() => {});
-  }, [apiFetch, isHostMachine, myDevice?.id, setHistory]);
+  }, [apiFetch, isHostMachine, myDevice?.id, setHistory, mergeClientHistory]);
 
   useEffect(() => {
     if (isHistoryModalOpen) {
+      setSearchQuery('');
+      setDirectionFilter('all');
       fetchHistory();
 
-      // Continuous refresh every 2.5s while history modal is open so status never flickers or gets stale
+      // Refresh every 4s while history modal is open (single-pass backend lookup)
       const interval = setInterval(() => {
         fetchHistory();
-      }, 2500);
+      }, 4000);
 
       // Auto-refresh when window regains focus (e.g. after user deletes/moves files in Explorer)
       const handleFocus = () => {
@@ -246,9 +255,36 @@ export default function HistoryModal() {
 
   if (!isHistoryModalOpen) return null;
 
+  const isItemIncoming = (item) => {
+    if (item.direction) return item.direction === 'incoming';
+    const myId = myDevice?.id;
+    if (myId) {
+      if (item.senderId && item.senderId === myId) return false;
+      if (item.recipientId && (item.recipientId === myId || (isHostMachine && item.recipientId === 'host'))) {
+        return true;
+      }
+    }
+    return item.recipientName === myDevice?.name || (item.senderName && item.senderName !== myDevice?.name);
+  };
+
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const filteredHistory = history.filter((item) => {
+    const incoming = isItemIncoming(item);
+    if (directionFilter === 'incoming' && !incoming) return false;
+    if (directionFilter === 'outgoing' && incoming) return false;
+    if (normalizedQuery) {
+      const haystack = `${item.firstFileName || ''} ${item.senderName || ''} ${item.recipientName || ''} ${item.partnerName || ''}`.toLowerCase();
+      if (!haystack.includes(normalizedQuery)) return false;
+    }
+    return true;
+  });
+
   return (
     <div 
       className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-950/85 backdrop-blur-md animate-in fade-in duration-200"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) setIsHistoryModalOpen(false);
+      }}
     >
       <div 
         className="relative w-full max-w-xl max-h-[90vh] flex flex-col rounded-3xl glass-panel border border-slate-700/80 shadow-2xl overflow-hidden animate-in zoom-in-95 duration-200"
@@ -304,6 +340,53 @@ export default function HistoryModal() {
               </button>
             </div>
           </div>
+
+          {/* Search & Direction Filter Bar */}
+          {history.length > 0 && (
+            <div className="mt-3 flex flex-col xs:flex-row items-stretch xs:items-center gap-2" dir="rtl">
+              <div className="relative flex-1 min-w-0">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="بحث باسم الملف أو الجهاز..."
+                  className="w-full pr-8 pl-7 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-violet-500/50 transition-colors"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                    title="مسح البحث"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <div className="inline-flex items-center p-0.5 rounded-xl bg-slate-900/90 border border-slate-800 text-[11px] font-semibold shrink-0">
+                {[
+                  { id: 'all', label: 'الكل' },
+                  { id: 'incoming', label: 'مستلم' },
+                  { id: 'outgoing', label: 'مرسل' },
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setDirectionFilter(tab.id)}
+                    className={`px-2.5 py-1 rounded-lg transition-all ${
+                      directionFilter === tab.id
+                        ? 'bg-violet-500/25 text-violet-200 border border-violet-500/35 shadow-xs'
+                        : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
 
@@ -312,20 +395,31 @@ export default function HistoryModal() {
           className="flex-1 overflow-y-auto p-3 sm:p-5 space-y-3 custom-scrollbar min-h-[220px]"
           dir="ltr"
         >
-          {history.length > 0 ? (
-            history.map((item, idx) => {
-              const isIncoming = item.direction 
-                ? item.direction === 'incoming' 
-                : (item.recipientName === myDevice?.name || (item.senderName && item.senderName !== myDevice?.name));
+          {filteredHistory.length > 0 ? (
+            filteredHistory.map((item, idx) => {
+              const isIncoming = isItemIncoming(item);
               
-              const isDeleted = Boolean(item.isDeleted || item.fileExists === false);
+              // Only cross out host-received files that were actually deleted from the host's Downloads folder.
+              // Outgoing / transit transfers or remote client records are not stored in the host's Downloads dir.
+              const isDeleted = Boolean(isHostMachine && isIncoming && (item.isDeleted || item.fileExists === false));
+              const hasLocalDiskFile = Boolean(isHostMachine && !isDeleted && (item.fileExists === true || (isIncoming && item.fileExists !== false)));
 
               const myName = myDevice?.name || 'My Device';
               const sender = item.senderName || (isIncoming ? (item.partnerName || 'Peer') : myName);
               const recipient = item.recipientName || (isIncoming ? myName : (item.partnerName || 'Peer'));
               
-              const isMeSender = sender === myName || sender === myDevice?.name || sender === 'جهازي';
-              const isMeRecipient = recipient === myName || recipient === myDevice?.name || recipient === 'جهازي';
+              const isMeSender = Boolean(
+                (myDevice?.id && item.senderId && item.senderId === myDevice.id) ||
+                  sender === myName ||
+                  sender === myDevice?.name ||
+                  sender === 'جهازي'
+              );
+              const isMeRecipient = Boolean(
+                (myDevice?.id && item.recipientId && (item.recipientId === myDevice.id || (isHostMachine && item.recipientId === 'host'))) ||
+                  recipient === myName ||
+                  recipient === myDevice?.name ||
+                  recipient === 'جهازي'
+              );
 
               // Timestamp formatted: YYYY-M-D | 12:14 am
               const rawTimestamp = item.completedAt || item.timestamp || item.createdAt;
@@ -347,26 +441,31 @@ export default function HistoryModal() {
               if (item.savedPath) queryParams.set('filePath', item.savedPath);
               const queryString = queryParams.toString() ? `?${queryParams.toString()}` : '';
 
-              const thumbnailUrl = isImage && !hasFailed && !isDeleted
+              const canFetchPreview = isHostMachine ? hasLocalDiskFile : !isDeleted;
+              const thumbnailUrl = isImage && !hasFailed && canFetchPreview
                 ? `${baseUrl}/api/transfer/view/${encodeURIComponent(item.id || 'current')}/0${queryString}`
                 : null;
+
+              const canOpenItem = Boolean(
+                !isDeleted && openFile && (isHostMachine ? hasLocalDiskFile : Boolean(item.id))
+              );
 
               return (
                 <div
                   key={item.id || idx}
-                  draggable={!isMobileClient && !isDeleted}
+                  draggable={!isMobileClient && hasLocalDiskFile}
                   onDragStart={(e) => handleDragStart(e, item)}
                   className={`relative overflow-hidden rounded-2xl bg-gradient-to-b from-slate-900/95 via-slate-900/80 to-slate-950/95 border transition-all duration-150 group shadow-md hover:shadow-xl select-none ${
                     isDeleted
                       ? 'border-slate-800/60 opacity-80 hover:opacity-100 hover:border-slate-700'
                       : 'border-slate-800/90 hover:border-slate-700/80'
                   } ${
-                    !isMobileClient && !isDeleted ? 'cursor-grab active:cursor-grabbing hover:border-sky-500/40' : ''
+                    !isMobileClient && hasLocalDiskFile ? 'cursor-grab active:cursor-grabbing hover:border-sky-500/40' : ''
                   }`}
                   title={
                     isDeleted
                       ? 'هذا الملف محذوف وغير متوفر في مجلد التنزيلات'
-                      : (!isMobileClient ? 'اسحب هذا الملف وأفلته في سطح المكتب مباشرة' : undefined)
+                      : (!isMobileClient && hasLocalDiskFile ? 'اسحب هذا الملف وأفلته في سطح المكتب مباشرة' : undefined)
                   }
                 >
                   {/* Top Tier: File Profile & Metrics */}
@@ -375,8 +474,8 @@ export default function HistoryModal() {
                     {/* Left side: Grip + Avatar + File Metadata */}
                     <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
                       
-                      {/* Grip handle indicator (Desktop only - active when file exists) */}
-                      {!isMobileClient && !isDeleted && (
+                      {/* Grip handle indicator (Desktop only - active when local file exists on disk) */}
+                      {!isMobileClient && hasLocalDiskFile && (
                         <div 
                           className="text-slate-600 group-hover:text-sky-400 group-hover:scale-110 transition-all shrink-0 cursor-grab active:cursor-grabbing"
                           title="اسحب هذا الملف لسطح المكتب مباشرة"
@@ -387,9 +486,9 @@ export default function HistoryModal() {
 
                       {/* Avatar with Extension Micro-Tag / Image Thumbnail */}
                       <div 
-                        className={`relative shrink-0 ${!isDeleted && openFile && (item.savedPath || isIncoming || isHostMachine) ? 'cursor-pointer' : 'cursor-default'}`}
-                        onClick={!isDeleted && openFile && (item.savedPath || isIncoming || isHostMachine) ? (e) => { e.stopPropagation(); openFile(item); } : undefined}
-                        title={!isDeleted && thumbnailUrl ? 'انقر لعرض الصورة' : (!isDeleted && openFile && (item.savedPath || isIncoming || isHostMachine) ? 'انقر لفتح الملف مباشرة' : undefined)}
+                        className={`relative shrink-0 ${canOpenItem ? 'cursor-pointer' : 'cursor-default'}`}
+                        onClick={canOpenItem ? (e) => { e.stopPropagation(); openFile(item); } : undefined}
+                        title={canOpenItem && thumbnailUrl ? 'انقر لعرض الصورة' : (canOpenItem ? 'انقر لفتح الملف مباشرة' : undefined)}
                       >
                         <div className={`w-11 h-11 sm:w-12 sm:h-12 rounded-2xl ring-1 ring-white/5 flex items-center justify-center transition-all duration-200 overflow-hidden ${
                           isDeleted 
@@ -459,8 +558,8 @@ export default function HistoryModal() {
                       onMouseDown={(e) => e.stopPropagation()}
                     >
 
-                      {/* Open containing folder (Show in folder on PC) - Only visible when file is NOT deleted */}
-                      {!isDeleted && isHostMachine && (
+                      {/* Open containing folder (Show in folder on PC) - Only visible when local file exists on disk */}
+                      {hasLocalDiskFile && isHostMachine && (
                         <button
                           draggable={false}
                           onClick={(e) => {
@@ -526,6 +625,23 @@ export default function HistoryModal() {
                 </div>
               );
             })
+          ) : history.length > 0 ? (
+            <div className="py-12 text-center flex flex-col items-center justify-center" dir="rtl">
+              <Search className="w-6 h-6 text-slate-500 mb-2" />
+              <p className="text-sm font-semibold text-slate-300 mb-1">
+                لا توجد نتائج مطابقة للبحث
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setDirectionFilter('all');
+                }}
+                className="mt-2 px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-violet-300 text-xs font-semibold transition-colors"
+              >
+                إعادة ضبط الفلتر
+              </button>
+            </div>
           ) : (
             <div className="py-14 text-center flex flex-col items-center justify-center" dir="rtl">
               <div className="w-14 h-14 rounded-3xl bg-slate-800/50 border border-slate-700/50 flex items-center justify-center text-slate-500 mb-3.5 shadow-inner">

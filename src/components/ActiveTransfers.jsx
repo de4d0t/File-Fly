@@ -1,7 +1,6 @@
 import React, { useRef, useEffect, useState } from 'react';
 import { 
   ArrowUpRight, 
-  ArrowDownLeft, 
   Gauge, 
   Clock, 
   CheckCircle2, 
@@ -10,21 +9,15 @@ import {
   Loader2,
   FolderOpen,
   DownloadCloud,
-  Play,
   FileText,
   Image as ImageIcon,
   Film,
   Music,
   Archive,
   Package,
-  Eye,
   Check,
   X,
-  Smartphone,
-  Laptop,
-  Monitor,
-  Move,
-  GripVertical
+  Move
 } from 'lucide-react';
 import { useFileFly } from '../context/FileFlyContext.jsx';
 import { getServerBaseUrl } from '../services/serverDiscovery.js';
@@ -120,22 +113,68 @@ export default function ActiveTransfers() {
     }
   }, [isCompleted, isIncoming, isServerHost, transferId, firstFileName, activeTransfer?.files]);
 
-  // On iOS: Dismiss completed incoming transfer locally after all downloads have been initiated
-  useEffect(() => {
-    if (isCompleted && isIncoming && isIOS) {
-      const fileCount = activeTransfer?.files?.length || 1;
-      const delay = fileCount > 1 ? (fileCount * 700) + 1500 : 1500;
-      const timer = setTimeout(() => {
-        dismissActiveTransfer();
-      }, delay);
-      return () => clearTimeout(timer);
-    }
-  }, [isCompleted, isIncoming, isIOS, activeTransfer?.files?.length, dismissActiveTransfer]);
-
   if (!activeTransfer) return null;
 
-  // On iOS: Hide completed incoming modal completely so native iOS download prompt is unobstructed
-  if (isIncoming && isCompleted && isIOS) return null;
+  // On iOS: Render a sleek non-blocking bottom card when completed so native Safari download prompt
+  // is completely unobstructed while still offering reliable one-tap manual download if Safari blocks auto-download.
+  if (isIncoming && isCompleted && isIOS) {
+    const iosFiles = activeTransfer?.files || [
+      { name: activeTransfer.firstFileName, size: activeTransfer.totalBytes },
+    ];
+    const baseUrl = getServerBaseUrl();
+
+    return (
+      <div className="fixed bottom-3 left-3 right-3 z-40 animate-in slide-in-from-bottom-5 duration-200">
+        <div
+          className="rounded-2xl glass-panel p-3.5 border border-emerald-500/45 shadow-2xl shadow-emerald-500/15 bg-slate-950/95 text-right"
+          dir="rtl"
+        >
+          <div className="flex items-center justify-between gap-2 mb-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="w-7 h-7 rounded-xl bg-emerald-500/20 border border-emerald-500/35 text-emerald-400 flex items-center justify-center shrink-0">
+                <Check className="w-4 h-4 stroke-[2.5]" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-white truncate">اكتمل الاستلام بنجاح</div>
+                <div className="text-[10px] text-slate-400 truncate">
+                  في حال لم يبدأ التنزيل تلقائياً اضغط حفظ أدناه
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={dismissActiveTransfer}
+              className="p-1.5 rounded-full bg-slate-800/80 text-slate-400 hover:text-white transition-colors shrink-0"
+              title="إغلاق"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="space-y-1.5 max-h-36 overflow-y-auto custom-scrollbar">
+            {iosFiles.map((file, idx) => (
+              <div
+                key={idx}
+                className="flex items-center justify-between gap-2 p-2 rounded-xl bg-slate-900/80 border border-slate-800"
+              >
+                <span className="text-xs font-medium text-slate-200 truncate flex-1" title={file.name}>
+                  {file.name || `ملف ${idx + 1}`}
+                </span>
+                <a
+                  href={`${baseUrl}/api/transfer/download/${activeTransfer.id}/${idx}`}
+                  download={file.name || `file_${idx}`}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/35 text-emerald-300 text-[11px] font-bold shrink-0 active:scale-95 transition-all"
+                >
+                  <DownloadCloud className="w-3.5 h-3.5" />
+                  <span>تنزيل</span>
+                </a>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   const isWaitingApproval = activeTransfer.status === 'waiting_approval';
   const isDeclined = activeTransfer.status === 'declined';
@@ -663,7 +702,7 @@ export default function ActiveTransfers() {
                       {isWaitingApproval && (
                         <button
                           type="button"
-                          onClick={() => removeSenderFile(file.name)}
+                          onClick={() => removeSenderFile(file.relativePath || file.webkitRelativePath || file.name)}
                           className="w-6 h-6 rounded-lg bg-slate-900/90 hover:bg-red-500/20 text-slate-400 hover:text-red-400 border border-slate-700/70 hover:border-red-500/50 flex items-center justify-center transition-all cursor-pointer active:scale-90"
                           title="إلغاء إرسال هذا الملف"
                         >

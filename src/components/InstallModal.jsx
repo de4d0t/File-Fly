@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   X, 
   CheckCircle2, 
@@ -76,6 +76,15 @@ export default function InstallModal() {
     (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
   const port = typeof window !== 'undefined' ? window.location.port || '53316' : '53316';
 
+  useEffect(() => {
+    if (!isInstallModalOpen) return;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setIsInstallModalOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isInstallModalOpen, setIsInstallModalOpen]);
+
   if (!isInstallModalOpen) return null;
 
   const handleNativeInstall = async () => {
@@ -92,7 +101,12 @@ export default function InstallModal() {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/85 backdrop-blur-md animate-in fade-in duration-200">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/85 backdrop-blur-md animate-in fade-in duration-200"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) setIsInstallModalOpen(false);
+      }}
+    >
       <div className="relative w-full max-w-md rounded-2xl sm:rounded-3xl glass-panel p-4 sm:p-5 border border-slate-700/80 shadow-2xl animate-in zoom-in-95 duration-200 text-right">
         
         {/* Close Button */}

@@ -1,16 +1,86 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef } from 'react';
 import { 
   Laptop, 
   Smartphone, 
   Monitor, 
-  UploadCloud
+  UploadCloud,
+  FolderUp,
+  MessageSquareText
 } from 'lucide-react';
 import { useFileFly } from '../context/FileFlyContext.jsx';
 
+/**
+ * Recursively extracts File objects (preserving relative folder paths) when directories are dropped
+ */
+async function extractDroppedFiles(dataTransfer) {
+  const items = dataTransfer?.items ? Array.from(dataTransfer.items) : [];
+  const entries = items
+    .filter((item) => item.kind === 'file' && typeof item.webkitGetAsEntry === 'function')
+    .map((item) => item.webkitGetAsEntry())
+    .filter(Boolean);
+
+  const hasDirectory = entries.some((entry) => entry.isDirectory);
+  if (!hasDirectory) {
+    return Array.from(dataTransfer?.files || []);
+  }
+
+  const collected = [];
+
+  const readAllDirectoryEntries = async (dirReader) => {
+    const all = [];
+    let batch = [];
+    do {
+      batch = await new Promise((resolve) => {
+        dirReader.readEntries(
+          (res) => resolve(res || []),
+          () => resolve([])
+        );
+      });
+      all.push(...batch);
+    } while (batch.length > 0);
+    return all;
+  };
+
+  const traverse = async (entry, parentPath = '') => {
+    if (!entry) return;
+    if (entry.isFile) {
+      const file = await new Promise((resolve) => {
+        entry.file(
+          (f) => resolve(f),
+          () => resolve(null)
+        );
+      });
+      if (file) {
+        const relPath = parentPath ? `${parentPath}/${file.name}` : file.name;
+        try {
+          Object.defineProperty(file, 'relativePath', {
+            value: relPath,
+            configurable: true,
+          });
+        } catch (_) {}
+        collected.push(file);
+      }
+    } else if (entry.isDirectory) {
+      const nextParent = parentPath ? `${parentPath}/${entry.name}` : entry.name;
+      const children = await readAllDirectoryEntries(entry.createReader());
+      for (const child of children) {
+        await traverse(child, nextParent);
+      }
+    }
+  };
+
+  for (const entry of entries) {
+    await traverse(entry, '');
+  }
+
+  return collected.length > 0 ? collected : Array.from(dataTransfer?.files || []);
+}
+
 export default function DeviceCard({ peer }) {
-  const { sendFilesToDevice } = useFileFly();
+  const { sendFilesToDevice, openClipboardModal, isMobileClient } = useFileFly();
   const [isDragOver, setIsDragOver] = useState(false);
   const fileInputRef = useRef(null);
+  const folderInputRef = useRef(null);
   const dragCounterRef = useRef(0);
 
   // Determine icon, OS badge, and accent gradient
@@ -73,22 +143,6 @@ export default function DeviceCard({ peer }) {
 
   const { icon: DeviceIcon, osLabel, badgeColor, iconBg, accent, glow, dot } = getDeviceDetails(peer.os);
 
-  useEffect(() => {
-    const handleWindowDragOver = (e) => {
-      e.preventDefault();
-      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
-    };
-    const handleWindowDrop = (e) => {
-      e.preventDefault();
-    };
-    window.addEventListener('dragover', handleWindowDragOver);
-    window.addEventListener('drop', handleWindowDrop);
-    return () => {
-      window.removeEventListener('dragover', handleWindowDragOver);
-      window.removeEventListener('drop', handleWindowDrop);
-    };
-  }, []);
-
   const handleDragEnter = (e) => {
     e.preventDefault();
     e.stopPropagation();
@@ -113,18 +167,25 @@ export default function DeviceCard({ peer }) {
     }
   };
 
-  const handleDrop = (e) => {
+  const handleDrop = async (e) => {
     e.preventDefault();
     e.stopPropagation();
     dragCounterRef.current = 0;
     setIsDragOver(false);
-    const files = e.dataTransfer?.files;
-    if (files && files.length > 0) {
-      sendFilesToDevice(peer, files);
+    const extracted = await extractDroppedFiles(e.dataTransfer);
+    if (extracted && extracted.length > 0) {
+      sendFilesToDevice(peer, extracted);
     }
   };
 
   const handleFileSelect = (e) => {
+    if (e.target.files?.length > 0) {
+      sendFilesToDevice(peer, e.target.files);
+      e.target.value = '';
+    }
+  };
+
+  const handleFolderSelect = (e) => {
     if (e.target.files?.length > 0) {
       sendFilesToDevice(peer, e.target.files);
       e.target.value = '';
@@ -145,7 +206,7 @@ export default function DeviceCard({ peer }) {
           : `glass-panel ${glow} hover:border-slate-600/80`
       }`}
     >
-      {/* Hidden File Input */}
+      {/* Hidden File & Folder Inputs */}
       <input
         type="file"
         multiple
@@ -153,6 +214,17 @@ export default function DeviceCard({ peer }) {
         onChange={handleFileSelect}
         className="hidden"
       />
+      {!isMobileClient && (
+        <input
+          type="file"
+          multiple
+          webkitdirectory=""
+          directory=""
+          ref={folderInputRef}
+          onChange={handleFolderSelect}
+          className="hidden"
+        />
+      )}
 
       {/* Accent gradient bar at top — color derived from OS type */}
       <div className={`absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r ${accent} opacity-90 pointer-events-none`} />
@@ -209,21 +281,51 @@ export default function DeviceCard({ peer }) {
         {/* Divider */}
         <div className="w-full h-px bg-slate-700/40 mb-3" />
 
-        {/* Interactive Drop & Click Upload Zone */}
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            fileInputRef.current?.click();
-          }}
-          className="w-full relative group/drop overflow-hidden rounded-xl p-3 border border-dashed border-slate-700/80 hover:border-emerald-400/80 bg-slate-900/40 hover:bg-emerald-500/10 transition-all duration-200 flex items-center justify-center gap-2.5 cursor-pointer active:scale-98"
-          title="انقر لاختيار ملفات أو اسحب وأفلت الملفات هنا"
-        >
-          <UploadCloud className="w-4 h-4 text-emerald-400 group-hover/drop:scale-110 transition-transform shrink-0" />
-          <span className="text-xs font-bold text-slate-200 group-hover/drop:text-emerald-300 transition-colors">
-            اسحب الملفات هنا أو انقر للاختيار
-          </span>
-        </button>
+        {/* Interactive Drop & Action Zone */}
+        <div className="flex items-stretch gap-2" dir="rtl">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              fileInputRef.current?.click();
+            }}
+            className="flex-1 min-w-0 relative group/drop overflow-hidden rounded-xl p-2.5 sm:p-3 border border-dashed border-slate-700/80 hover:border-emerald-400/80 bg-slate-900/40 hover:bg-emerald-500/10 transition-all duration-200 flex items-center justify-center gap-2 cursor-pointer active:scale-98"
+            title="انقر لاختيار ملفات أو اسحب وأفلت الملفات والمجلدات هنا"
+          >
+            <UploadCloud className="w-4 h-4 text-emerald-400 group-hover/drop:scale-110 transition-transform shrink-0" />
+            <span className="text-xs font-bold text-slate-200 group-hover/drop:text-emerald-300 transition-colors truncate">
+              {isMobileClient ? 'انقر لاختيار ملفات' : 'اسحب الملفات أو انقر للاختيار'}
+            </span>
+          </button>
+
+          {!isMobileClient && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                folderInputRef.current?.click();
+              }}
+              className="px-2.5 sm:px-3 rounded-xl border border-slate-700/80 hover:border-amber-400/60 bg-slate-900/60 hover:bg-amber-500/10 text-slate-300 hover:text-amber-300 transition-all duration-200 flex items-center justify-center gap-1.5 shrink-0 active:scale-95"
+              title="إرسال مجلد كامل بملفاته"
+            >
+              <FolderUp className="w-4 h-4 text-amber-400 shrink-0" />
+              <span className="text-[11px] font-semibold hidden xs:inline">مجلد</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              openClipboardModal?.(peer);
+            }}
+            className="px-2.5 sm:px-3 rounded-xl border border-slate-700/80 hover:border-sky-400/60 bg-slate-900/60 hover:bg-sky-500/10 text-slate-300 hover:text-sky-300 transition-all duration-200 flex items-center justify-center gap-1.5 shrink-0 active:scale-95"
+            title="إرسال نص أو رابط فوري"
+          >
+            <MessageSquareText className="w-4 h-4 text-sky-400 shrink-0" />
+            <span className="text-[11px] font-semibold">نص</span>
+          </button>
+        </div>
 
       </div>
     </div>

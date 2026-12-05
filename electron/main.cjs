@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, Notification, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, Notification, nativeImage, Tray, Menu } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const https = require('https');
@@ -119,6 +119,9 @@ function downloadFileWithProgress(url, destPath, onProgress, redirects = 0) {
         fileStream.on('error', fail);
       }
     );
+    req.setTimeout(30000, () => {
+      req.destroy(new Error('انقطع الاتصال أثناء تحميل التحديث'));
+    });
     req.on('error', reject);
   });
 }
@@ -152,8 +155,8 @@ process.on('unhandledRejection', (err) => {
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
-} else {
-  // Start background Express/WebSocket server automatically
+} else if (!process.argv.includes('--dev') && process.env.ELECTRON_DEV !== '1') {
+  // Start background Express/WebSocket server automatically in standalone mode
   try {
     const serverScript = path.join(__dirname, '..', 'server', 'index.js');
     if (fs.existsSync(serverScript)) {
@@ -172,6 +175,76 @@ if (process.platform === 'win32') {
 }
 
 let mainWindow = null;
+let tray = null;
+let isQuitting = false;
+let hasShownTrayNotice = false;
+
+function getConfiguredDownloadsDir() {
+  try {
+    const cfgPath = path.join(require('os').homedir(), '.filefly', 'config.json');
+    if (fs.existsSync(cfgPath)) {
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      if (cfg.downloadsDir && fs.existsSync(cfg.downloadsDir)) {
+        return cfg.downloadsDir;
+      }
+    }
+  } catch (_) {}
+  return app.getPath('downloads');
+}
+
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+    return;
+  }
+  if (!mainWindow.isVisible()) {
+    mainWindow.show();
+  }
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  mainWindow.focus();
+}
+
+function createTray() {
+  if (tray) return;
+  const icon = getAppIcon();
+  if (!icon || icon.isEmpty()) return;
+
+  try {
+    const trayIcon = process.platform === 'win32' ? icon.resize({ width: 16, height: 16 }) : icon;
+    tray = new Tray(trayIcon);
+    tray.setToolTip('FileFly — النقل السريع عبر الشبكة المحلية');
+
+    const contextMenu = Menu.buildFromTemplate([
+      {
+        label: 'إظهار نافذة FileFly',
+        click: () => showMainWindow(),
+      },
+      {
+        label: 'فتح مجلد التنزيلات',
+        click: () => {
+          const dir = getConfiguredDownloadsDir();
+          shell.openPath(dir);
+        },
+      },
+      { type: 'separator' },
+      {
+        label: 'خروج نهائي (إيقاف السيرفر)',
+        click: () => {
+          isQuitting = true;
+          app.quit();
+        },
+      },
+    ]);
+
+    tray.setContextMenu(contextMenu);
+    tray.on('click', () => showMainWindow());
+    tray.on('double-click', () => showMainWindow());
+  } catch (err) {
+    console.warn('[Electron Tray] Could not create tray:', err.message);
+  }
+}
 
 function resolveAssetPath(relPath) {
   const packedPath = path.join(__dirname, '..', relPath);
@@ -225,6 +298,14 @@ function createWindow() {
     console.warn(`[LOAD FAILED] Code ${errorCode}: ${errorDescription} (${validatedURL})`);
   });
 
+  // Always open external links / window.open popups in the user's default OS browser
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (typeof url === 'string' && /^https?:\/\//i.test(url)) {
+      shell.openExternal(url).catch(() => {});
+    }
+    return { action: 'deny' };
+  });
+
   // By default, load production server on port 53316. Load Vite 5173 when in dev mode
   const isViteDev =
     process.env.VITE_DEV === '1' ||
@@ -246,6 +327,22 @@ function createWindow() {
     mainWindow.show();
   });
 
+  mainWindow.on('close', (event) => {
+    if (!isQuitting && tray) {
+      event.preventDefault();
+      mainWindow.hide();
+      if (!hasShownTrayNotice && Notification.isSupported()) {
+        hasShownTrayNotice = true;
+        const notif = new Notification({
+          title: 'FileFly يعمل في الخلفية',
+          body: 'التطبيق جاهز في شريط المهام بجانب الساعة لاستقبال الملفات في أي وقت.',
+        });
+        notif.on('click', () => showMainWindow());
+        notif.show();
+      }
+    }
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
@@ -256,18 +353,17 @@ ipcMain.on('window:minimize', () => {
   if (mainWindow) mainWindow.minimize();
 });
 
-ipcMain.on('window:maximize', () => {
-  if (mainWindow) {
-    if (mainWindow.isMaximized()) {
-      mainWindow.unmaximize();
-    } else {
-      mainWindow.maximize();
-    }
-  }
+ipcMain.on('window:reveal', () => {
+  showMainWindow();
 });
 
 ipcMain.on('window:close', () => {
   if (mainWindow) mainWindow.close();
+});
+
+ipcMain.on('window:quit', () => {
+  isQuitting = true;
+  app.quit();
 });
 
 // File picker dialogs
@@ -295,8 +391,16 @@ ipcMain.handle('shell:openFile', async (event, filePath) => {
 
 ipcMain.handle('shell:showInFolder', async (event, filePath) => {
   if (filePath && fs.existsSync(filePath)) {
-    shell.showItemInFolder(filePath);
-    return true;
+    try {
+      if (fs.statSync(filePath).isDirectory()) {
+        await shell.openPath(filePath);
+      } else {
+        shell.showItemInFolder(filePath);
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
   return false;
 });
@@ -356,9 +460,13 @@ ipcMain.on('ondragstart', (event, filePath) => {
 });
 
 // System Notifications
-ipcMain.on('notify', (event, { title, body }) => {
+ipcMain.on('notify', (event, { title, body, revealOnClick = true }) => {
   if (Notification.isSupported()) {
-    new Notification({ title, body }).show();
+    const notif = new Notification({ title, body });
+    if (revealOnClick) {
+      notif.on('click', () => showMainWindow());
+    }
+    notif.show();
   }
 });
 
@@ -520,6 +628,7 @@ ipcMain.handle('updater:install', async (_event, payload = {}) => {
     updaterProc.unref();
 
     setTimeout(() => {
+      isQuitting = true;
       app.quit();
     }, 600);
 
@@ -533,19 +642,24 @@ ipcMain.handle('updater:install', async (_event, payload = {}) => {
 
 if (gotSingleInstanceLock) {
   app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    }
+    showMainWindow();
+  });
+
+  app.on('before-quit', () => {
+    isQuitting = true;
+    try {
+      if (typeof globalThis.__fileflyShutdown === 'function') {
+        globalThis.__fileflyShutdown();
+      }
+    } catch (_) {}
   });
 
   app.whenReady().then(() => {
+    createTray();
     createWindow();
 
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) {
-        createWindow();
-      }
+      showMainWindow();
     });
   });
 }

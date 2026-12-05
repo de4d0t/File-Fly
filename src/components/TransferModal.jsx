@@ -28,13 +28,18 @@ import {
 export default function TransferModal() {
   const { pendingIncomingRequest, respondToIncomingRequest, myDevice } = useFileFly();
   const [timeLeft, setTimeLeft] = useState(60);
-  const [excludedFileNames, setExcludedFileNames] = useState(new Set());
+  const [excludedFileKeys, setExcludedFileKeys] = useState(new Set());
   const timerRef = useRef(null);
+  const respondRef = useRef(respondToIncomingRequest);
+
+  useEffect(() => {
+    respondRef.current = respondToIncomingRequest;
+  }, [respondToIncomingRequest]);
 
   // Flash document title and start timer when request arrives
   useEffect(() => {
     if (pendingIncomingRequest) {
-      setExcludedFileNames(new Set());
+      setExcludedFileKeys(new Set());
       setTimeLeft(60);
 
       const originalTitle = document.title;
@@ -48,7 +53,7 @@ export default function TransferModal() {
               clearInterval(timerRef.current);
               timerRef.current = null;
             }
-            respondToIncomingRequest('decline');
+            respondRef.current?.('decline');
             return 0;
           }
           return prev - 1;
@@ -67,25 +72,25 @@ export default function TransferModal() {
 
   if (!pendingIncomingRequest) return null;
 
+  const getFileKey = (f) => f.relativePath || f.name;
   const { sender, files: allFiles = [] } = pendingIncomingRequest;
-  const activeFiles = allFiles.filter((f) => !excludedFileNames.has(f.name));
+  const activeFiles = allFiles.filter((f) => !excludedFileKeys.has(getFileKey(f)));
   const activeTotalBytes = activeFiles.reduce((acc, f) => acc + (f.size || 0), 0);
 
-  const handleToggleFile = (fileName) => {
-    setExcludedFileNames((prev) => {
-      const next = new Set(prev);
-      if (next.has(fileName)) {
-        next.delete(fileName);
-      } else {
-        next.add(fileName);
-      }
+  const handleToggleFile = (fileKey) => {
+    const next = new Set(excludedFileKeys);
+    if (next.has(fileKey)) {
+      next.delete(fileKey);
+    } else {
+      next.add(fileKey);
+    }
 
-      // If all files have been excluded, auto-decline the transfer
-      if (next.size >= allFiles.length) {
-        handleDecline();
-      }
-      return next;
-    });
+    // If all files have been excluded, auto-decline outside state updater
+    if (next.size >= allFiles.length) {
+      handleDecline();
+      return;
+    }
+    setExcludedFileKeys(next);
   };
 
   // Helper to pick device icon
@@ -286,7 +291,7 @@ export default function TransferModal() {
         <div className="grid grid-cols-2 gap-2 mb-4">
           <div className="p-2.5 rounded-xl bg-slate-900/50 border border-slate-800 flex items-center justify-between px-3">
             <span className="text-xs text-slate-400">إجمالي الحجم:</span>
-            <span className="text-xs font-bold text-white font-mono bg-slate-800/80 px-2 py-0.5 rounded-md text-emerald-300">
+            <span className="text-xs font-bold text-white font-mono bg-slate-800/80 px-2 py-0.5 rounded-md text-emerald-300" dir="ltr">
               {formatBytes(activeTotalBytes)}
             </span>
           </div>
@@ -306,8 +311,10 @@ export default function TransferModal() {
 
           <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-2.5 max-h-48 overflow-y-auto space-y-1.5 custom-scrollbar">
             {allFiles.map((file, idx) => {
-              const isExcluded = excludedFileNames.has(file.name);
+              const fileKey = getFileKey(file);
+              const isExcluded = excludedFileKeys.has(fileKey);
               const { icon, label, tagClass } = getFileBadge(file.name);
+              const hasSubfolder = Boolean(file.relativePath && file.relativePath !== file.name);
               return (
                 <div
                   key={idx}
@@ -322,8 +329,8 @@ export default function TransferModal() {
                       {icon}
                     </div>
                     <div className="min-w-0 flex-1">
-                      <div className={`font-medium truncate text-xs ${isExcluded ? 'text-slate-400' : 'text-slate-200'}`}>
-                        {file.name}
+                      <div className={`font-medium truncate text-xs ${isExcluded ? 'text-slate-400' : 'text-slate-200'}`} title={fileKey}>
+                        {hasSubfolder ? file.relativePath : file.name}
                       </div>
                       <div className="flex items-center gap-1.5 mt-0.5">
                         <span className={`px-1.5 py-0.2 rounded text-[9px] font-semibold border ${tagClass}`}>
@@ -341,7 +348,7 @@ export default function TransferModal() {
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      handleToggleFile(file.name);
+                      handleToggleFile(fileKey);
                     }}
                     className={`w-6 h-6 rounded-lg border flex items-center justify-center transition-all shrink-0 cursor-pointer active:scale-90 ${
                       isExcluded

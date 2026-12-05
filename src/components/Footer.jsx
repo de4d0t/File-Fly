@@ -22,6 +22,13 @@ const GitHubIcon = ({ className = 'w-4 h-4' }) => (
 );
 
 export default function Footer() {
+  const handleExternalClick = (e, url) => {
+    if (typeof window !== 'undefined' && window.fileflyDesktop?.openExternalUrl) {
+      e.preventDefault();
+      window.fileflyDesktop.openExternalUrl(url);
+    }
+  };
+
   return (
     <footer className="w-full max-w-[560px] mx-auto px-3.5 sm:px-4 pb-3.5 sm:pb-4 mt-auto shrink-0">
       <div 
@@ -41,6 +48,7 @@ export default function Footer() {
             href="https://t.me/YYxYY"
             target="_blank"
             rel="noopener noreferrer"
+            onClick={(e) => handleExternalClick(e, 'https://t.me/YYxYY')}
             title="قناة التليجرام (@YYxYY)"
             className="w-7 h-7 rounded-lg hover:bg-[#229ED9]/15 text-slate-400 hover:text-[#229ED9] flex items-center justify-center transition-all duration-150 active:scale-90"
           >
@@ -52,6 +60,7 @@ export default function Footer() {
             href="https://instagram.com/3BF"
             target="_blank"
             rel="noopener noreferrer"
+            onClick={(e) => handleExternalClick(e, 'https://instagram.com/3BF')}
             title="حساب الانستغرام (@3BF)"
             className="w-7 h-7 rounded-lg hover:bg-[#E1306C]/15 text-slate-400 hover:text-[#E1306C] flex items-center justify-center transition-all duration-150 active:scale-90"
           >
@@ -63,6 +72,7 @@ export default function Footer() {
             href="https://iq-cyborg.vercel.app/"
             target="_blank"
             rel="noopener noreferrer"
+            onClick={(e) => handleExternalClick(e, 'https://iq-cyborg.vercel.app/')}
             title="الموقع الإلكتروني (iq-cyborg.vercel.app)"
             className="w-7 h-7 rounded-lg hover:bg-sky-500/15 text-slate-400 hover:text-sky-400 flex items-center justify-center transition-all duration-150 active:scale-90"
           >
@@ -74,6 +84,7 @@ export default function Footer() {
             href="https://github.com/de4d0t"
             target="_blank"
             rel="noopener noreferrer"
+            onClick={(e) => handleExternalClick(e, 'https://github.com/de4d0t')}
             title="GitHub (@de4d0t)"
             className="w-7 h-7 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white flex items-center justify-center transition-all duration-150 active:scale-90"
           >

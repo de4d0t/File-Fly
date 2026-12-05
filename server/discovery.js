@@ -147,29 +147,34 @@ export class PeerDiscovery {
   }
 
   startBroadcasting() {
-    if (this.config.visible) {
+    if (this.config.visible && this.isRadarEnabled) {
       this.announce('ANNOUNCE');
     }
     this.broadcastTimer = setInterval(() => {
-      if (this.config.visible) {
+      if (this.config.visible && this.isRadarEnabled) {
         this.announce('ANNOUNCE');
       }
     }, BROADCAST_INTERVAL_MS);
+    this.broadcastTimer.unref?.();
   }
 
   startCleanupTimer() {
+    let offlineTicks = 0;
     this.cleanupTimer = setInterval(() => {
       const now = Date.now();
       const hostIP = getPrimaryLocalIP();
       let changed = false;
 
-      // If computer has no active Wi-Fi/LAN (only 127.0.0.1), immediately clear all remote peers!
+      // Require 2 consecutive offline ticks (~4s) before clearing peers to avoid brief Wi-Fi switch flicker
       if (hostIP === '127.0.0.1') {
-        if (this.peers.size > 0) {
+        offlineTicks++;
+        if (offlineTicks >= 2 && this.peers.size > 0) {
           this.peers.clear();
           this.notifyPeersChanged();
           return;
         }
+      } else {
+        offlineTicks = 0;
       }
 
       for (const [id, peer] of this.peers.entries()) {
@@ -186,6 +191,7 @@ export class PeerDiscovery {
         this.notifyPeersChanged();
       }
     }, 2000);
+    this.cleanupTimer.unref?.();
   }
 
   addOrUpdatePeer(peer) {

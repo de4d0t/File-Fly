@@ -1,17 +1,28 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { socketService } from '../services/socketClient.js';
-import { requestTransferToPeer, uploadFilesToPeer, checkTransferApproval, cancelTransferOnPeer } from '../services/fileSender.js';
-import { 
-  playTransferRequestSound, 
-  playTransferAcceptedSound,
-  playSuccessSound, 
+import {
+  requestTransferToPeer,
+  uploadFilesToPeer,
+  waitForTransferApproval,
+  cancelTransferOnPeer,
+  sendClipboardToPeer,
+} from '../services/fileSender.js';
+import {
+  playTransferRequestSound,
+  playSuccessSound,
   playDeclinedSound,
-  playButtonClickSound,
-  requestNotificationPermission,
-  showSystemNotification 
+  showSystemNotification,
 } from '../utils/soundEffects.js';
 import { formatBytes, generateUUID } from '../utils/formatters.js';
 import { getServerBaseUrl, setServerBaseUrl } from '../services/serverDiscovery.js';
+import {
+  getClientOS,
+  shortenDeviceName,
+  getInitialClientIdentity,
+  filterAndDeduplicatePeers,
+} from '../hooks/useDeviceIdentity.js';
+import { usePwaInstall } from '../hooks/usePwaInstall.js';
+import { useTransferHistory } from '../hooks/useTransferHistory.js';
 
 const FileFlyContext = createContext(null);
 
@@ -33,228 +44,48 @@ export function FileFlyProvider({ children }) {
     return normalized;
   }, []);
 
-  const isHostMachine = typeof window !== 'undefined' && (
-    Boolean(window.fileflyDesktop) ||
-    window.location.hostname === 'localhost' ||
-    window.location.hostname === '127.0.0.1' ||
-    localStorage.getItem('filefly_is_host') === 'true'
-  );
-
-  const getClientOS = () => {
-    const ua = navigator.userAgent || '';
-    if (/iPhone|iPad|iPod/i.test(ua)) return 'ios';
-    if (/Android/i.test(ua)) return 'android';
-    if (/Mac/i.test(ua)) return 'mac';
-    if (/Win/i.test(ua)) return 'windows';
-    if (/Linux/i.test(ua)) return 'linux';
-    return 'browser';
-  };
-
-  const getClientBrandInfo = () => {
-    const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '';
-
-    if (/ipad/i.test(ua)) return { os: 'ios', label: 'iPad' };
-    if (/iphone|ipod/i.test(ua)) return { os: 'ios', label: 'iPhone' };
-
-    if (/android/i.test(ua)) {
-      if (/samsung|sm-[a-z0-9]+/i.test(ua)) return { os: 'android', label: 'Samsung' };
-      if (/redmi/i.test(ua)) return { os: 'android', label: 'Redmi' };
-      if (/xiaomi|poco/i.test(ua)) return { os: 'android', label: 'Xiaomi' };
-      if (/pixel/i.test(ua)) return { os: 'android', label: 'Pixel' };
-      if (/huawei/i.test(ua)) return { os: 'android', label: 'Huawei' };
-      if (/honor/i.test(ua)) return { os: 'android', label: 'Honor' };
-      if (/oppo/i.test(ua)) return { os: 'android', label: 'OPPO' };
-      if (/vivo/i.test(ua)) return { os: 'android', label: 'vivo' };
-      if (/oneplus/i.test(ua)) return { os: 'android', label: 'OnePlus' };
-      if (/realme/i.test(ua)) return { os: 'android', label: 'Realme' };
-      return { os: 'android', label: 'Android' };
+  const [isHostMachine, setIsHostMachine] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    if (
+      Boolean(window.fileflyDesktop) ||
+      window.location.hostname === 'localhost' ||
+      window.location.hostname === '127.0.0.1'
+    ) {
+      return true;
     }
+    const savedHostIp = localStorage.getItem('filefly_host_ip');
+    return Boolean(
+      localStorage.getItem('filefly_is_host') === 'true' &&
+        savedHostIp &&
+        window.location.hostname === savedHostIp
+    );
+  });
 
-    if (/mac/i.test(ua)) return { os: 'mac', label: 'Mac' };
-    if (/win/i.test(ua)) return { os: 'windows', label: 'PC' };
-    if (/linux/i.test(ua)) return { os: 'linux', label: 'Linux' };
-
-    return { os: 'browser', label: 'Device' };
-  };
-
-  const getClientDefaultName = (clientId) => {
-    const brand = getClientBrandInfo();
-    const shortCode = (clientId ? clientId.replace(/[^a-zA-Z0-9]/g, '').slice(-4) : Math.random().toString(36).slice(-4)).toUpperCase();
-    return `${brand.label}-${shortCode}`;
-  };
-
-  /**
-   * Cleans long generic Windows hostnames (e.g. DESKTOP-8K2Q1M9 (Windows) -> PC-8K2Q)
-   */
-  const shortenDeviceName = (rawName) => {
-    if (!rawName) return 'PC';
-    let name = rawName.trim().replace(/\s*\(Windows\)\s*$/i, '');
-    if (name === 'main computer' || name === 'جهازي') return 'PC';
-    if (/^(DESKTOP|LAPTOP)-([A-Z0-9]{3,4})[A-Z0-9]*$/i.test(name)) {
-      const match = name.match(/^(DESKTOP|LAPTOP)-([A-Z0-9]{3,4})/i);
-      return `PC-${match[2]}`;
-    }
-    return name;
-  };
-
-  // Helper to load client settings safely from localStorage
-  const getInitialClientIdentity = () => {
-    if (typeof window === 'undefined') {
-      return { id: 'temp-id', name: isHostMachine ? 'PC' : 'My Device', visible: true };
-    }
-    const id = localStorage.getItem('filefly_device_id') || generateUUID();
-    localStorage.setItem('filefly_device_id', id);
-
-    let savedName = localStorage.getItem('filefly_device_name');
-    
-    // Automatically upgrade generic legacy placeholder names while preserving user-chosen Arabic or English names
-    const LEGACY_GENERIC_NAMES = new Set([
-      'PC',
-      'main computer',
-      'Device',
-      'My Device',
-      'جهازي',
-      'جهاز غير معروف',
-      'حاسوب / هاتف',
-    ]);
-    const isGenericLegacy = !savedName || (!isHostMachine && LEGACY_GENERIC_NAMES.has(savedName.trim()));
-
-    if (savedName && !isGenericLegacy) {
-      const cleanName = shortenDeviceName(savedName);
-      if (cleanName !== savedName) {
-        savedName = cleanName;
-        localStorage.setItem('filefly_device_name', cleanName);
-      }
-    }
-
-    const name = (!isHostMachine && isGenericLegacy)
-      ? getClientDefaultName(id)
-      : (savedName || (isHostMachine ? 'PC' : getClientDefaultName(id)));
-
-    if (name && (!savedName || isGenericLegacy)) {
-      localStorage.setItem('filefly_device_name', name);
-    }
-
-    const visible = localStorage.getItem('filefly_device_visible') !== 'false';
-
-    return { id, name, visible };
-  };
-
-  const initialIdentity = getInitialClientIdentity();
-
-  const savedHostId = typeof window !== 'undefined' ? localStorage.getItem('filefly_host_id') : null;
-  const savedHostIp = typeof window !== 'undefined' ? localStorage.getItem('filefly_host_ip') : null;
-
-  // Device identity
-  const [myDevice, setMyDevice] = useState({
-    id: isHostMachine && savedHostId ? savedHostId : initialIdentity.id,
-    name: initialIdentity.name,
-    visible: initialIdentity.visible,
-    os: getClientOS(),
-    ip: isHostMachine ? (savedHostIp || (typeof window !== 'undefined' ? window.location.hostname : '127.0.0.1')) : null,
-    port: 53316,
-    isHost: isHostMachine,
+  const [myDevice, setMyDevice] = useState(() => {
+    const initialIdentity = getInitialClientIdentity(isHostMachine);
+    const savedHostId = typeof window !== 'undefined' ? localStorage.getItem('filefly_host_id') : null;
+    const savedHostIp = typeof window !== 'undefined' ? localStorage.getItem('filefly_host_ip') : null;
+    return {
+      id: isHostMachine && savedHostId ? savedHostId : initialIdentity.id,
+      name: initialIdentity.name,
+      visible: initialIdentity.visible,
+      os: getClientOS(),
+      ip: isHostMachine ? savedHostIp || (typeof window !== 'undefined' ? window.location.hostname : '127.0.0.1') : null,
+      port: 53316,
+      isHost: isHostMachine,
+    };
   });
 
   const [isOnline, setIsOnline] = useState(false);
   const [peers, setPeers] = useState([]);
-
-  const [history, setHistory] = useState(() => {
-    if (typeof window !== 'undefined') {
-      try {
-        const saved = localStorage.getItem('filefly_client_history');
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          return Array.isArray(parsed) ? parsed.filter((i) => i && (i.id || i.firstFileName)) : [];
-        }
-      } catch (_) {}
-    }
-    return [];
-  });
-
-  const addHistoryRecord = (record) => {
-    setHistory((prev) => {
-      const updated = [record, ...(prev || []).filter((h) => h.id !== record.id)].slice(0, 60);
-      if (typeof window !== 'undefined') {
-        try {
-          localStorage.setItem('filefly_client_history', JSON.stringify(updated));
-        } catch (_) {}
-      }
-      return updated;
-    });
-  };
-
-  const getDeletedHistoryIds = () => {
-    if (typeof window === 'undefined') return new Set();
-    try {
-      const raw = localStorage.getItem('filefly_deleted_history_ids');
-      const parsed = raw ? JSON.parse(raw) : [];
-      return new Set(Array.isArray(parsed) ? parsed : []);
-    } catch (_) {
-      return new Set();
-    }
-  };
-
-  const recordDeletedHistoryIds = (ids = []) => {
-    if (typeof window === 'undefined' || !ids.length) return;
-    try {
-      const set = getDeletedHistoryIds();
-      ids.forEach((id) => {
-        if (id) set.add(id);
-      });
-      const trimmed = Array.from(set).slice(-200);
-      localStorage.setItem('filefly_deleted_history_ids', JSON.stringify(trimmed));
-    } catch (_) {}
-  };
-
-  const clearHistory = async () => {
-    const currentItems = history || [];
-    setHistory([]);
-    if (typeof window !== 'undefined') {
-      try {
-        localStorage.removeItem('filefly_client_history');
-      } catch (_) {}
-    }
-    if (isHostMachine || myDeviceRef.current?.isHost) {
-      try {
-        await apiFetch('/api/history/clear', { method: 'POST' });
-      } catch (_) {}
-    } else {
-      recordDeletedHistoryIds(currentItems.map((h) => h?.id).filter(Boolean));
-    }
-  };
-
-  const deleteHistoryItem = async (itemId) => {
-    if (!itemId) return;
-    setHistory((prev) => {
-      const updated = (prev || []).filter((h) => h.id !== itemId);
-      if (typeof window !== 'undefined') {
-        try {
-          localStorage.setItem('filefly_client_history', JSON.stringify(updated));
-        } catch (_) {}
-      }
-      return updated;
-    });
-    if (isHostMachine || myDeviceRef.current?.isHost) {
-      try {
-        await apiFetch(`/api/history/delete/${encodeURIComponent(itemId)}`, { method: 'POST' });
-      } catch (_) {}
-    } else {
-      recordDeletedHistoryIds([itemId]);
-    }
-  };
   const [isScanning, setIsScanning] = useState(false);
   const [isRadarActive, setIsRadarActive] = useState(true);
-
-  useEffect(() => {
-    if (typeof window !== 'undefined') {
-      localStorage.setItem('filefly_radar_active', 'true');
-    }
-  }, []);
   const [pendingIncomingRequest, setPendingIncomingRequest] = useState(null);
-  
-  // Active transfer state for progress bars
   const [activeTransfer, setActiveTransfer] = useState(null);
+
+  // Instant Clipboard / Text sharing state
+  const [clipboardTargetPeer, setClipboardTargetPeer] = useState(null);
+  const [incomingClipboard, setIncomingClipboard] = useState(null);
 
   // Modals state
   const [isQrModalOpen, setIsQrModalOpen] = useState(false);
@@ -262,68 +93,42 @@ export function FileFlyProvider({ children }) {
   const [isRenameModalOpen, setIsRenameModalOpen] = useState(false);
   const [isInstallModalOpen, setIsInstallModalOpen] = useState(false);
 
-  // PWA Installation state
-  const [deferredInstallPrompt, setDeferredInstallPrompt] = useState(null);
-  const [isAppInstalled, setIsAppInstalled] = useState(
-    typeof window !== 'undefined' &&
-    (Boolean(window.fileflyDesktop) || window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true)
-  );
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-
-    const handleBeforeInstallPrompt = (e) => {
-      e.preventDefault();
-      setDeferredInstallPrompt(e);
-    };
-
-    const handleAppInstalled = () => {
-      setIsAppInstalled(true);
-      setDeferredInstallPrompt(null);
-    };
-
-    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-    window.addEventListener('appinstalled', handleAppInstalled);
-
-    return () => {
-      window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-      window.removeEventListener('appinstalled', handleAppInstalled);
-    };
-  }, []);
-
-  const installPwaApp = async () => {
-    if (deferredInstallPrompt) {
-      try {
-        deferredInstallPrompt.prompt();
-        const choice = await deferredInstallPrompt.userChoice;
-        if (choice && choice.outcome === 'accepted') {
-          setIsAppInstalled(true);
-          setDeferredInstallPrompt(null);
-          return true;
-        }
-      } catch (err) {
-        console.warn('[FileFly PWA] Prompt failed:', err);
-      }
-    }
-    return false;
-  };
-
-  // Active XHR upload controller reference
+  const hostDeviceRef = useRef(null);
+  const myDeviceRef = useRef(myDevice);
+  const isHostRef = useRef(isHostMachine);
+  const activeTransferRef = useRef(activeTransfer);
   const uploadControllerRef = useRef(null);
   const cancelledTransfersRef = useRef(new Set());
   const activeBatchRef = useRef(null);
-
-  const hostDeviceRef = useRef(null);
-  const myDeviceRef = useRef(myDevice);
-  const activeTransferRef = useRef(activeTransfer);
 
   useEffect(() => {
     myDeviceRef.current = myDevice;
   }, [myDevice]);
 
   useEffect(() => {
+    isHostRef.current = isHostMachine;
+  }, [isHostMachine]);
+
+  useEffect(() => {
     activeTransferRef.current = activeTransfer;
   }, [activeTransfer]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('filefly_radar_active', 'true');
+    }
+  }, []);
+
+  const { deferredInstallPrompt, isAppInstalled, installPwaApp } = usePwaInstall();
+
+  const {
+    history,
+    setHistory,
+    addHistoryRecord,
+    mergeClientHistory,
+    clearHistory,
+    deleteHistoryItem,
+  } = useTransferHistory({ isHostMachine, myDeviceRef, apiFetch });
 
   // Initialize Socket and listeners
   useEffect(() => {
@@ -337,8 +142,8 @@ export function FileFlyProvider({ children }) {
           clearTimeout(disconnectPeersTimer);
           disconnectPeersTimer = null;
         }
-        if (!isHostMachine) {
-          const clientIdentity = getInitialClientIdentity();
+        if (!isHostRef.current) {
+          const clientIdentity = getInitialClientIdentity(false);
           socketService.send('REGISTER_PEER', {
             id: clientIdentity.id,
             name: clientIdentity.name,
@@ -351,11 +156,9 @@ export function FileFlyProvider({ children }) {
           clearTimeout(disconnectPeersTimer);
           disconnectPeersTimer = null;
         }
-        // If Wi-Fi is turned off or offline, clear peers immediately!
         if (typeof navigator !== 'undefined' && !navigator.onLine) {
           setPeers([]);
         } else {
-          // If socket connection dropped, clear peers after 1.5s grace period
           disconnectPeersTimer = setTimeout(() => {
             setPeers([]);
           }, 1500);
@@ -380,7 +183,6 @@ export function FileFlyProvider({ children }) {
     };
 
     const handlePageHide = (e) => {
-      // When the page/window is destroyed or closed (not retained in bfcache)
       if (!e.persisted) {
         handlePageExit();
       }
@@ -404,7 +206,15 @@ export function FileFlyProvider({ children }) {
     window.addEventListener('pagehide', handlePageHide);
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
-    const unsubInit = (data) => {
+    const processPeers = (rawPeers, overrideDevice = null, overrideIsHost = null) =>
+      filterAndDeduplicatePeers(
+        rawPeers,
+        overrideDevice || myDeviceRef.current,
+        hostDeviceRef.current,
+        overrideIsHost !== null ? overrideIsHost : isHostRef.current
+      );
+
+    const unsubInitEvent = socketService.on('INIT_STATE', (data) => {
       const host = data.hostDevice || data.device;
       if (host) {
         hostDeviceRef.current = host;
@@ -412,11 +222,13 @@ export function FileFlyProvider({ children }) {
 
       const isHost = Boolean(
         data.isLocalHost ||
-        window.fileflyDesktop ||
-        window.location.hostname === 'localhost' ||
-        window.location.hostname === '127.0.0.1' ||
-        (typeof window !== 'undefined' && localStorage.getItem('filefly_is_host') === 'true')
+          window.fileflyDesktop ||
+          window.location.hostname === 'localhost' ||
+          window.location.hostname === '127.0.0.1'
       );
+
+      isHostRef.current = isHost;
+      setIsHostMachine(isHost);
 
       if (isHost && host) {
         const cleanHost = { ...host, name: shortenDeviceName(host.name) };
@@ -429,11 +241,15 @@ export function FileFlyProvider({ children }) {
           localStorage.setItem('filefly_is_host', 'true');
         }
         if (data.peers) {
-          setPeers(processPeersList(data.peers, cleanHost));
+          setPeers(processPeers(data.peers, cleanHost, true));
         }
       } else {
-        // Remote client (Laptop 2 or Phone)
-        const clientIdentity = getInitialClientIdentity();
+        if (typeof window !== 'undefined' && data.isLocalHost === false) {
+          try {
+            localStorage.removeItem('filefly_is_host');
+          } catch (_) {}
+        }
+        const clientIdentity = getInitialClientIdentity(false);
         const clientOS = getClientOS();
 
         const clientDevice = {
@@ -448,7 +264,6 @@ export function FileFlyProvider({ children }) {
         setMyDevice(clientDevice);
         myDeviceRef.current = clientDevice;
 
-        // Announce our presence to the host
         socketService.send('REGISTER_PEER', {
           id: clientIdentity.id,
           name: clientIdentity.name,
@@ -456,12 +271,10 @@ export function FileFlyProvider({ children }) {
           os: clientOS,
         });
 
-        // Set peers: filter out self and deduplicate
         if (data.peers) {
-          setPeers(processPeersList(data.peers, clientDevice));
+          setPeers(processPeers(data.peers, clientDevice, false));
         }
 
-        // Remote client (Phone / Tablet): Strictly load only this client's transfers!
         try {
           const saved = localStorage.getItem('filefly_client_history');
           if (saved) {
@@ -472,7 +285,6 @@ export function FileFlyProvider({ children }) {
         } catch (_) {}
       }
 
-      // Server history strictly applied only for host machine
       if (isHost) {
         if (data.history && Array.isArray(data.history) && data.history.length > 0) {
           setHistory(data.history);
@@ -485,94 +297,31 @@ export function FileFlyProvider({ children }) {
           apiFetch('/api/history')
             .then((r) => r.json())
             .then((d) => {
-              if (d.history && Array.isArray(d.history) && d.history.length > 0) {
-                setHistory(d.history);
-                if (typeof window !== 'undefined') {
-                  try {
-                    localStorage.setItem('filefly_client_history', JSON.stringify(d.history));
-                  } catch (_) {}
+              if (d.history && Array.isArray(d.history)) {
+                if (d.downloadsDir) {
+                  setMyDevice((prev) => ({ ...prev, downloadsDir: d.downloadsDir }));
+                }
+                if (d.history.length > 0) {
+                  setHistory(d.history);
+                  if (typeof window !== 'undefined') {
+                    try {
+                      localStorage.setItem('filefly_client_history', JSON.stringify(d.history));
+                    } catch (_) {}
+                  }
                 }
               }
             })
             .catch(() => {});
         }
       }
-    };
-
-    const processPeersList = (rawPeers, overrideDevice = null) => {
-      const currentMyDevice = overrideDevice || myDeviceRef.current;
-      const savedClientId = typeof window !== 'undefined' ? localStorage.getItem('filefly_device_id') : null;
-      const savedHostId = typeof window !== 'undefined' ? localStorage.getItem('filefly_host_id') : null;
-      const host = hostDeviceRef.current;
-      const hostId = host?.id || savedHostId;
-      const isCurrentHost = Boolean(isHostMachine || currentMyDevice?.isHost);
-
-      const filtered = (rawPeers || []).filter((p) => {
-        if (!p || !p.id) return false;
-        if (currentMyDevice?.id && p.id === currentMyDevice.id) return false;
-        if (savedClientId && p.id === savedClientId) return false;
-
-        // On the host machine, NEVER include the host peer or localhost in peers list
-        if (isCurrentHost) {
-          if (p.isHost || (hostId && p.id === hostId) || p.ip === '127.0.0.1' || p.ip === 'localhost') return false;
-        }
-
-        // On remote client, filter out self by IP
-        if (!currentMyDevice?.isHost && p.isHost) return true;
-        if (!currentMyDevice?.isHost && currentMyDevice?.ip && p.ip === currentMyDevice.ip) return false;
-        return true;
-      });
-
-
-      // Strict IP deduplication: One IP address belongs to one physical device
-      const ipMap = new Map();
-      for (const peer of filtered) {
-        const existing = ipMap.get(peer.ip);
-        if (!existing || (peer.lastSeen || 0) >= (existing.lastSeen || 0)) {
-          ipMap.set(peer.ip, peer);
-        }
-      }
-
-      return Array.from(ipMap.values()).map((p) => ({
-        ...p,
-        name: shortenDeviceName(p.name),
-      }));
-    };
-
-    const unsubInitEvent = socketService.on('INIT_STATE', unsubInit);
+    });
 
     const unsubClientHistory = socketService.on('CLIENT_HISTORY', (clientHistory) => {
-      if (Array.isArray(clientHistory) && clientHistory.length > 0) {
-        const deletedIds = getDeletedHistoryIds();
-        const filteredIncoming = clientHistory.filter((item) => item?.id && !deletedIds.has(item.id));
-        if (filteredIncoming.length === 0) return;
-
-        setHistory((prev) => {
-          const map = new Map();
-          // Keep previous items
-          [...(prev || [])].forEach((item) => {
-            if (item?.id && !deletedIds.has(item.id)) map.set(item.id, item);
-          });
-          // Merge newly received clientHistory on top (with latest disk existence status)
-          filteredIncoming.forEach((item) => {
-            if (item?.id) {
-              const existing = map.get(item.id) || {};
-              map.set(item.id, { ...existing, ...item });
-            }
-          });
-          const merged = Array.from(map.values()).slice(0, 60);
-          if (typeof window !== 'undefined') {
-            try {
-              localStorage.setItem('filefly_client_history', JSON.stringify(merged));
-            } catch (_) {}
-          }
-          return merged;
-        });
-      }
+      mergeClientHistory(clientHistory);
     });
 
     const unsubPeers = socketService.on('PEERS_UPDATE', (peersList) => {
-      setPeers(processPeersList(peersList));
+      setPeers(processPeers(peersList));
     });
 
     const unsubScanStatus = socketService.on('SCAN_STATUS', (status) => {
@@ -581,7 +330,7 @@ export function FileFlyProvider({ children }) {
     });
 
     const unsubDevice = socketService.on('DEVICE_UPDATE', (updated) => {
-      if (isHostMachine) {
+      if (isHostRef.current) {
         setMyDevice((prev) => ({ ...prev, ...updated }));
       }
     });
@@ -589,7 +338,7 @@ export function FileFlyProvider({ children }) {
     const unsubHostUpdate = socketService.on('HOST_UPDATE', (updatedHost) => {
       if (updatedHost) {
         hostDeviceRef.current = updatedHost;
-        if (isHostMachine) {
+        if (isHostRef.current) {
           setMyDevice((prev) => ({
             ...prev,
             ...updatedHost,
@@ -599,28 +348,63 @@ export function FileFlyProvider({ children }) {
       }
     });
 
-    // When someone wants to send files to this device
+    // Incoming Clipboard / Text Share
+    const unsubClipboard = socketService.on('CLIPBOARD_SHARE', (clip) => {
+      if (!clip || !clip.text) return;
+      const currentId = myDeviceRef.current?.id;
+      if (clip.sender?.id && currentId && clip.sender.id === currentId) return;
+
+      const recipientId = clip.recipient?.id;
+      const isTargetedToMe =
+        (recipientId && currentId && recipientId === currentId) ||
+        (isHostRef.current && (recipientId === 'host' || recipientId === hostDeviceRef.current?.id || !recipientId));
+
+      if (!isTargetedToMe) return;
+
+      setIsQrModalOpen(false);
+      setIsHistoryModalOpen(false);
+      setIsRenameModalOpen(false);
+      setIsInstallModalOpen(false);
+      setClipboardTargetPeer(null);
+
+      setIncomingClipboard(clip);
+      playTransferRequestSound();
+
+      const senderName = clip.sender?.name || 'جهاز متصل';
+      const preview = clip.text.length > 60 ? `${clip.text.slice(0, 60)}...` : clip.text;
+
+      showSystemNotification(`نص جديد من ${senderName}`, {
+        body: preview,
+        tag: 'filefly-clipboard',
+        renotify: true,
+      });
+
+      if (window.fileflyDesktop?.revealWindow) {
+        window.fileflyDesktop.revealWindow();
+      }
+      if (window.fileflyDesktop?.showNotification) {
+        window.fileflyDesktop.showNotification(`نص وارد من ${senderName} - FileFly`, preview);
+      }
+    });
+
+    // Incoming File Transfer Request
     const unsubRequest = socketService.on('TRANSFER_REQUEST', (transfer) => {
       const currentId = myDeviceRef.current?.id;
 
-      // 1. STRICT SAFETY CHECK: If I am the sender, DO NOT show incoming prompt to myself
       if (transfer.sender?.id && currentId && transfer.sender.id === currentId) {
         return;
       }
 
-      // 2. STRICT RECIPIENT CHECK: Verify that I am indeed the intended recipient!
       const recipientId = transfer.recipient?.id;
-      const isTargetedToMe = (
+      const isTargetedToMe =
         (recipientId && currentId && recipientId === currentId) ||
-        (isHostMachine && (recipientId === 'host' || recipientId === hostDeviceRef.current?.id || !recipientId))
-      );
+        (isHostRef.current && (recipientId === 'host' || recipientId === hostDeviceRef.current?.id || !recipientId));
 
       if (!isTargetedToMe) {
         return;
       }
 
-      // 3. AUTO-ACCEPT SUBSEQUENT BATCH FILES:
-      // If this file belongs to an already accepted batch from the same sender, accept automatically!
+      // Auto-accept subsequent batch files
       if (
         transfer.batch?.batchId &&
         transfer.batch.current > 1 &&
@@ -650,17 +434,15 @@ export function FileFlyProvider({ children }) {
         return;
       }
 
-      // Automatically dismiss any open modal so transfer request is immediately unobstructed
       setIsQrModalOpen(false);
       setIsHistoryModalOpen(false);
       setIsRenameModalOpen(false);
       setIsInstallModalOpen(false);
+      setClipboardTargetPeer(null);
 
-      // Set pending request to display TransferModal immediately
       setPendingIncomingRequest(transfer);
       playTransferRequestSound();
 
-      // Show browser system notification (Windows, Mac, Android)
       const senderName = transfer.sender?.name || 'جهاز متصل';
       const fileCount = transfer.files?.length || 1;
       const sizeStr = formatBytes(transfer.totalBytes || 0);
@@ -671,7 +453,9 @@ export function FileFlyProvider({ children }) {
         renotify: true,
       });
 
-      // Show native desktop notification if running in Electron
+      if (window.fileflyDesktop?.revealWindow) {
+        window.fileflyDesktop.revealWindow();
+      }
       if (window.fileflyDesktop?.showNotification) {
         window.fileflyDesktop.showNotification(
           'طلب استلام ملف جديد - FileFly',
@@ -680,7 +464,6 @@ export function FileFlyProvider({ children }) {
       }
     });
 
-    // Transfer updated (e.g. sender removed a file before recipient accepts)
     const unsubUpdated = socketService.on('TRANSFER_UPDATED', (transfer) => {
       setPendingIncomingRequest((prev) => {
         if (prev?.id === transfer.id) {
@@ -707,16 +490,17 @@ export function FileFlyProvider({ children }) {
       });
     });
 
-    // Live progress for incoming & outgoing files
     const unsubProgress = socketService.on('TRANSFER_PROGRESS', (progress) => {
       setActiveTransfer((prev) => {
-        // STRICT ISOLATION: Ignore if this device is not involved in this transfer
         const currentMyId = myDeviceRef.current?.id;
-        const isMyTransfer = 
+        const isMyTransfer =
           prev?.id === progress.id ||
           (currentMyId && progress.senderId === currentMyId) ||
           (currentMyId && progress.recipientId === currentMyId) ||
-          (isHostMachine && (progress.recipientId === 'host' || progress.recipientId === hostDeviceRef.current?.id || progress.recipientId === currentMyId));
+          (isHostRef.current &&
+            (progress.recipientId === 'host' ||
+              progress.recipientId === hostDeviceRef.current?.id ||
+              progress.recipientId === currentMyId));
 
         if (!isMyTransfer) {
           return prev;
@@ -736,7 +520,6 @@ export function FileFlyProvider({ children }) {
           };
         }
         if (!prev || (prev.id && prev.id !== progress.id)) {
-          // If we currently have an outgoing transfer in progress, do not overwrite it with incoming progress
           if (prev?.direction === 'outgoing') {
             return prev;
           }
@@ -755,7 +538,8 @@ export function FileFlyProvider({ children }) {
         }
         return {
           ...prev,
-          bytesTransferred: progress.bytesTransferred !== undefined ? progress.bytesTransferred : prev.bytesTransferred,
+          bytesTransferred:
+            progress.bytesTransferred !== undefined ? progress.bytesTransferred : prev.bytesTransferred,
           totalBytes: progress.totalBytes !== undefined ? progress.totalBytes : prev.totalBytes,
           percentage: progress.percentage !== undefined ? progress.percentage : prev.percentage,
           speedBps: progress.speedBps !== undefined ? progress.speedBps : prev.speedBps,
@@ -764,30 +548,30 @@ export function FileFlyProvider({ children }) {
       });
     });
 
-    // Transfer completed
     const unsubCompleted = socketService.on('TRANSFER_COMPLETED', (transfer) => {
       const currentMyId = myDeviceRef.current?.id;
       const currentHostId = hostDeviceRef.current?.id;
       const activeId = activeTransferRef.current?.id;
       const resolvedCount = transfer.files?.length || transfer.historyItem?.filesCount || 1;
-      const resolvedFirstFileName = transfer.historyItem?.firstFileName || transfer.firstFileName || transfer.files?.[0]?.name || 'ملف';
+      const resolvedFirstFileName =
+        transfer.historyItem?.firstFileName || transfer.firstFileName || transfer.files?.[0]?.name || 'ملف';
 
-      // STRICT ISOLATION: Ignore if this device is not the sender and not the intended recipient
       const isSender = transfer.sender?.id === currentMyId;
-      const isRecipient = transfer.recipient?.id === currentMyId || 
-                          (isHostMachine && (transfer.recipient?.id === 'host' || transfer.recipient?.id === currentHostId || transfer.recipient?.id === currentMyId));
+      const isRecipient =
+        transfer.recipient?.id === currentMyId ||
+        (isHostRef.current &&
+          (transfer.recipient?.id === 'host' ||
+            transfer.recipient?.id === currentHostId ||
+            transfer.recipient?.id === currentMyId));
       const isMyActiveSession = activeId === transfer.id;
 
       if (!isSender && !isRecipient && !isMyActiveSession) {
-        // Third-party device on network: Strict privacy, completely ignore
         return;
       }
 
       playSuccessSound();
       const isIncomingTransfer = Boolean(
-        transfer.direction === 'incoming' || 
-        isRecipient || 
-        activeTransferRef.current?.direction === 'incoming'
+        transfer.direction === 'incoming' || isRecipient || activeTransferRef.current?.direction === 'incoming'
       );
 
       setActiveTransfer((prev) => {
@@ -795,11 +579,18 @@ export function FileFlyProvider({ children }) {
         const firstFileName = resolvedFirstFileName || prev?.firstFileName || 'ملف';
         const isIncoming = isIncomingTransfer || prev?.direction === 'incoming';
 
-        const resolvedSavedPath = transfer.savedPath || transfer.historyItem?.savedPath || transfer.files?.[0]?.savedPath || prev?.savedPath || null;
-        const resolvedFiles = (transfer.files || transfer.historyItem?.files || prev?.files || []).map((f, idx) => ({
-          ...f,
-          savedPath: f.savedPath || (idx === 0 ? resolvedSavedPath : null),
-        }));
+        const resolvedSavedPath =
+          transfer.savedPath ||
+          transfer.historyItem?.savedPath ||
+          transfer.files?.[0]?.savedPath ||
+          prev?.savedPath ||
+          null;
+        const resolvedFiles = (transfer.files || transfer.historyItem?.files || prev?.files || []).map(
+          (f, idx) => ({
+            ...f,
+            savedPath: f.savedPath || (idx === 0 ? resolvedSavedPath : null),
+          })
+        );
 
         if (!prev || (prev.id && prev.id !== transfer.id)) {
           return {
@@ -816,47 +607,57 @@ export function FileFlyProvider({ children }) {
             status: 'completed',
           };
         }
-        return { 
-          ...prev, 
-          status: 'completed', 
-          percentage: 100, 
+        return {
+          ...prev,
+          status: 'completed',
+          percentage: 100,
           bytesTransferred: prev.totalBytes,
           filesCount: resolvedCount,
-          files: resolvedFiles.length ? resolvedFiles : (prev?.files || []),
+          files: resolvedFiles.length ? resolvedFiles : prev?.files || [],
           savedPath: resolvedSavedPath,
         };
       });
 
-      // Show system notification for completion
-      showSystemNotification('اكتمل نقل الملف بنجاح! 🎉', {
-        body: `تم استلام ${resolvedFirstFileName} بنجاح عبر FileFly.`,
-        tag: 'filefly-transfer',
-      });
+      showSystemNotification(
+        isIncomingTransfer ? 'اكتمل استلام الملف بنجاح! 🎉' : 'تم إرسال الملف بنجاح! 🎉',
+        {
+          body: isIncomingTransfer
+            ? `تم استلام ${resolvedFirstFileName} بنجاح عبر FileFly.`
+            : `تم إرسال ${resolvedFirstFileName} بنجاح عبر FileFly.`,
+          tag: 'filefly-transfer',
+        }
+      );
 
       const clientHistoryItem = {
         ...(transfer.historyItem || {}),
         id: transfer.id,
+        senderId: transfer.sender?.id || transfer.historyItem?.senderId || (isIncomingTransfer ? null : currentMyId),
+        recipientId: transfer.recipient?.id || transfer.historyItem?.recipientId || (isIncomingTransfer ? currentMyId : null),
         direction: isIncomingTransfer ? 'incoming' : 'outgoing',
-        senderName: transfer.sender?.name || (isIncomingTransfer ? (transfer.partnerName || 'مرسل') : (myDeviceRef.current?.name || 'جهازي')),
-        recipientName: transfer.recipient?.name || (isIncomingTransfer ? (myDeviceRef.current?.name || 'جهازي') : (transfer.partnerName || 'مستلم')),
+        senderName:
+          transfer.sender?.name ||
+          (isIncomingTransfer ? transfer.partnerName || 'مرسل' : myDeviceRef.current?.name || 'جهازي'),
+        recipientName:
+          transfer.recipient?.name ||
+          (isIncomingTransfer ? myDeviceRef.current?.name || 'جهازي' : transfer.partnerName || 'مستلم'),
         partnerName: isIncomingTransfer
-          ? (transfer.sender?.name || 'مرسل')
-          : (transfer.recipient?.name || 'مستلم'),
+          ? transfer.sender?.name || 'مرسل'
+          : transfer.recipient?.name || 'مستلم',
         firstFileName: resolvedFirstFileName,
         filesCount: resolvedCount,
         totalBytes: transfer.totalBytes || 0,
-        savedPath: transfer.savedPath || transfer.historyItem?.savedPath || resolvedSavedPath || null,
+        savedPath: isIncomingTransfer ? (transfer.savedPath || transfer.historyItem?.savedPath || null) : null,
+        fileExists: isIncomingTransfer ? true : false,
+        isDeleted: false,
         completedAt: Date.now(),
       };
       addHistoryRecord(clientHistoryItem);
 
-      // Keep outgoing completion visible for 25s; incoming remains until receiver clicks dismiss or 3 mins
       setTimeout(() => {
         setActiveTransfer((curr) => (curr?.status === 'completed' && curr?.direction !== 'incoming' ? null : curr));
       }, 25000);
     });
 
-    // Transfer declined by recipient
     const unsubDeclined = socketService.on('TRANSFER_DECLINED', (transfer) => {
       const isSender = transfer?.sender?.id === myDeviceRef.current?.id;
       if (isSender) {
@@ -878,19 +679,14 @@ export function FileFlyProvider({ children }) {
       });
 
       if (window.fileflyDesktop?.showNotification) {
-        window.fileflyDesktop.showNotification(
-          'تم رفض طلب النقل - FileFly',
-          `قام ${partner} برفض طلب نقل الملف.`
-        );
+        window.fileflyDesktop.showNotification('تم رفض طلب النقل - FileFly', `قام ${partner} برفض طلب نقل الملف.`);
       }
 
-      // Keep declined notification visible for 9 seconds
       setTimeout(() => {
         setActiveTransfer((curr) => (curr?.status === 'declined' ? null : curr));
       }, 9000);
     });
 
-    // Transfer cancelled
     const unsubCancelled = socketService.on('TRANSFER_CANCELLED', () => {
       playDeclinedSound();
       setActiveTransfer(null);
@@ -921,6 +717,10 @@ export function FileFlyProvider({ children }) {
     });
 
     return () => {
+      if (disconnectPeersTimer) {
+        clearTimeout(disconnectPeersTimer);
+        disconnectPeersTimer = null;
+      }
       window.removeEventListener('offline', handleWindowOffline);
       window.removeEventListener('beforeunload', handlePageExit);
       window.removeEventListener('pagehide', handlePageHide);
@@ -932,6 +732,7 @@ export function FileFlyProvider({ children }) {
       unsubScanStatus();
       unsubDevice();
       unsubHostUpdate();
+      unsubClipboard();
       unsubRequest();
       unsubUpdated();
       unsubProgress();
@@ -941,9 +742,8 @@ export function FileFlyProvider({ children }) {
       unsubHistoryCleared();
       unsubHistoryDeleted();
     };
-  }, [isHostMachine]);
+  }, [apiFetch, addHistoryRecord, mergeClientHistory, setHistory]);
 
-  // Toggle Visibility (مكشوف / مخفي)
   const toggleVisibility = async () => {
     const nextState = !myDevice.visible;
     setMyDevice((prev) => ({ ...prev, visible: nextState }));
@@ -958,11 +758,10 @@ export function FileFlyProvider({ children }) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ visible: nextState }),
         });
-      } catch (e) {}
+      } catch (_) {}
     }
   };
 
-  // Update device name
   const updateDeviceName = async (newName) => {
     if (!newName || !newName.trim()) return;
     const name = newName.trim();
@@ -978,11 +777,31 @@ export function FileFlyProvider({ children }) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name }),
         });
-      } catch (e) {}
+      } catch (_) {}
     }
   };
 
-  // Toggle Radar Scanner (تشغيل / إيقاف الرادار المستمر)
+  const updateDownloadsDir = async (newDir) => {
+    if (!isHostMachine || !newDir || !newDir.trim()) {
+      return { ok: false, error: 'مسار المجلد مطلوب' };
+    }
+    try {
+      const res = await apiFetch('/api/downloads-dir', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ downloadsDir: newDir.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        return { ok: false, error: data?.error || 'تعذر تحديث مجلد الحفظ' };
+      }
+      setMyDevice((prev) => ({ ...prev, downloadsDir: data.downloadsDir }));
+      return { ok: true, downloadsDir: data.downloadsDir };
+    } catch (err) {
+      return { ok: false, error: err?.message || 'تعذر الاتصال بالسيرفر' };
+    }
+  };
+
   const toggleRadar = () => {
     setIsRadarActive((prev) => {
       const next = !prev;
@@ -994,10 +813,26 @@ export function FileFlyProvider({ children }) {
     });
   };
 
-  // Refresh discovered peers list
   const refreshPeers = () => {
     socketService.send('REFRESH_PEERS');
   };
+
+  // Clipboard / Text Sharing actions
+  const openClipboardModal = useCallback((peer) => {
+    if (peer) setClipboardTargetPeer(peer);
+  }, []);
+
+  const closeClipboardModal = useCallback(() => {
+    setClipboardTargetPeer(null);
+  }, []);
+
+  const dismissIncomingClipboard = useCallback(() => {
+    setIncomingClipboard(null);
+  }, []);
+
+  const sendTextToPeer = useCallback(async (peer, text) => {
+    return await sendClipboardToPeer(peer, text, myDeviceRef.current);
+  }, []);
 
   // Accept or decline incoming transfer (supports partial accepted files)
   const respondToIncomingRequest = async (decision, acceptedFiles = null) => {
@@ -1006,16 +841,15 @@ export function FileFlyProvider({ children }) {
     const transferId = request.id;
 
     if (decision === 'accept') {
-      const finalFiles = Array.isArray(acceptedFiles) && acceptedFiles.length > 0
-        ? acceptedFiles
-        : request.files;
+      const finalFiles =
+        Array.isArray(acceptedFiles) && acceptedFiles.length > 0 ? acceptedFiles : request.files;
       const finalTotalBytes = finalFiles.reduce((acc, f) => acc + (f.size || 0), 0);
-      const acceptedFileNames = finalFiles.map((f) => f.name);
+      const acceptedFileNames = finalFiles.map((f) => f.relativePath || f.name);
 
       if (request.batch?.batchId) {
         activeBatchRef.current = {
           batchId: request.batch.batchId,
-          expiresAt: Date.now() + 300000, // 5 minutes validity
+          expiresAt: Date.now() + 300000,
         };
       }
 
@@ -1038,14 +872,18 @@ export function FileFlyProvider({ children }) {
         await apiFetch('/api/transfer/respond', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ transferId, decision: 'accept', responderId: myDevice.id, acceptedFileNames }),
+          body: JSON.stringify({
+            transferId,
+            decision: 'accept',
+            responderId: myDevice.id,
+            acceptedFileNames,
+          }),
         });
-      } catch (e) {}
+      } catch (_) {}
     } else {
       activeBatchRef.current = null;
       playDeclinedSound();
 
-      // Show temporary declined status toast on recipient screen
       setActiveTransfer({
         id: transferId,
         direction: 'incoming',
@@ -1066,26 +904,24 @@ export function FileFlyProvider({ children }) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ transferId, decision: 'decline', responderId: myDevice.id }),
         });
-      } catch (e) {}
+      } catch (_) {}
     }
 
     setPendingIncomingRequest(null);
   };
 
-  // Initiate sending files to a peer
+  // Initiate sending files to a peer (instant WebSocket approval + fallback)
   const sendFilesToDevice = async (peer, fileList) => {
     if (!fileList || fileList.length === 0) return;
 
     const files = Array.from(fileList);
     const isRecipientPhone = Boolean(
       peer.os === 'ios' ||
-      peer.os === 'android' ||
-      /iphone|ipad|ipod|android|mobile/i.test(peer.name || '')
+        peer.os === 'android' ||
+        /iphone|ipad|ipod|android|mobile/i.test(peer.name || '')
     );
 
-    // ─────────────────────────────────────────────────────────────
-    // 1. MOBILE PHONE RECIPIENT ONLY: Send sequentially file by file
-    // ─────────────────────────────────────────────────────────────
+    // 1. Mobile phone recipient with multiple files: sequential transfer
     if (isRecipientPhone && files.length > 1) {
       const totalFilesCount = files.length;
       const batchId = generateUUID();
@@ -1093,7 +929,6 @@ export function FileFlyProvider({ children }) {
       try {
         for (let i = 0; i < totalFilesCount; i++) {
           if (cancelledTransfersRef.current.has(batchId)) {
-            console.log('[FileFly] Sequential transfer cancelled by user');
             return;
           }
 
@@ -1122,42 +957,37 @@ export function FileFlyProvider({ children }) {
 
           setActiveTransfer(transferState);
 
-          // Step 1: Send transfer request for single file
-          const { transferId, targetBaseUrl } = await requestTransferToPeer(peer, singleFileList, myDevice, batchInfo);
+          const { transferId, targetBaseUrl } = await requestTransferToPeer(
+            peer,
+            singleFileList,
+            myDevice,
+            batchInfo
+          );
           transferState.id = transferId;
           transferState.targetBaseUrl = targetBaseUrl;
           setActiveTransfer({ ...transferState });
 
-          // Step 2: Poll for recipient response
-          let approved = false;
-          let checkAttempts = 0;
-          const maxAttempts = 60;
+          const approval = await waitForTransferApproval(
+            targetBaseUrl,
+            transferId,
+            () => cancelledTransfersRef.current.has(transferId) || cancelledTransfersRef.current.has(batchId),
+            60000
+          );
 
-          while (!approved && checkAttempts < maxAttempts) {
-            if (cancelledTransfersRef.current.has(transferId) || cancelledTransfersRef.current.has(batchId)) {
-              return;
-            }
-            await new Promise((r) => setTimeout(r, i === 0 ? 1000 : 400));
-            if (cancelledTransfersRef.current.has(transferId) || cancelledTransfersRef.current.has(batchId)) {
-              return;
-            }
-            checkAttempts++;
-            const statusResponse = await checkTransferApproval(targetBaseUrl, transferId);
-            if (statusResponse.status === 'accepted') {
-              approved = true;
-              break;
-            }
-            if (statusResponse.status === 'declined' || statusResponse.status === 'cancelled') {
-              playDeclinedSound();
-              setActiveTransfer({ ...transferState, status: 'declined' });
-              setTimeout(() => {
-                setActiveTransfer((curr) => (curr?.status === 'declined' ? null : curr));
-              }, 6000);
-              return;
-            }
+          if (cancelledTransfersRef.current.has(transferId) || cancelledTransfersRef.current.has(batchId)) {
+            return;
           }
 
-          if (!approved) {
+          if (approval.status === 'declined' || approval.status === 'cancelled') {
+            playDeclinedSound();
+            setActiveTransfer({ ...transferState, status: 'declined' });
+            setTimeout(() => {
+              setActiveTransfer((curr) => (curr?.status === 'declined' ? null : curr));
+            }, 6000);
+            return;
+          }
+
+          if (approval.status !== 'accepted') {
             setActiveTransfer({ ...transferState, status: 'timeout' });
             setTimeout(() => {
               setActiveTransfer((curr) => (curr?.status === 'timeout' ? null : curr));
@@ -1165,7 +995,6 @@ export function FileFlyProvider({ children }) {
             return;
           }
 
-          // Step 3: Stream file upload
           transferState.status = 'transferring';
           setActiveTransfer({ ...transferState });
 
@@ -1204,6 +1033,8 @@ export function FileFlyProvider({ children }) {
 
           addHistoryRecord({
             id: transferId,
+            senderId: myDeviceRef.current?.id || null,
+            recipientId: peer.id || null,
             direction: 'outgoing',
             senderName: myDeviceRef.current?.name || 'جهازي',
             recipientName: peer.name,
@@ -1211,22 +1042,28 @@ export function FileFlyProvider({ children }) {
             filesCount: 1,
             firstFileName: currentFile.name,
             totalBytes: currentFile.size,
+            fileExists: false,
+            isDeleted: false,
             completedAt: Date.now(),
           });
 
           if (i < totalFilesCount - 1) {
-            setActiveTransfer((prev) => prev ? {
-              ...prev,
-              percentage: 100,
-              status: 'transferring',
-              firstFileName: `تم نقل ${currentFile.name}، جاري بدء الملف التالي (${i + 2}/${totalFilesCount})...`,
-            } : null);
-            await new Promise((r) => setTimeout(r, 2000));
+            setActiveTransfer((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    percentage: 100,
+                    status: 'transferring',
+                    firstFileName: `تم نقل ${currentFile.name}، جاري بدء الملف التالي (${i + 2}/${totalFilesCount})...`,
+                  }
+                : null
+            );
+            await new Promise((r) => setTimeout(r, 1500));
           }
         }
 
         playSuccessSound();
-        setActiveTransfer((prev) => prev ? { ...prev, status: 'completed', percentage: 100 } : null);
+        setActiveTransfer((prev) => (prev ? { ...prev, status: 'completed', percentage: 100 } : null));
         setTimeout(() => {
           setActiveTransfer((curr) => (curr?.status === 'completed' ? null : curr));
         }, 7000);
@@ -1248,9 +1085,7 @@ export function FileFlyProvider({ children }) {
       return;
     }
 
-    // ─────────────────────────────────────────────────────────────
-    // 2. DESKTOP / PC RECIPIENT (or single file): Direct batch
-    // ─────────────────────────────────────────────────────────────
+    // 2. Desktop / PC recipient (or single file): Direct batch upload
     const totalBytes = files.reduce((acc, f) => acc + (f.size || 0), 0);
     let filesToUpload = files;
 
@@ -1272,51 +1107,35 @@ export function FileFlyProvider({ children }) {
     setActiveTransfer(transferState);
 
     try {
-      // Step 1: Send transfer request for all files
       const { transferId, targetBaseUrl } = await requestTransferToPeer(peer, files, myDevice, null);
       transferState.id = transferId;
       transferState.targetBaseUrl = targetBaseUrl;
       setActiveTransfer({ ...transferState });
 
-      // Step 2: Poll for recipient response
-      let approved = false;
-      let checkAttempts = 0;
-      const maxAttempts = 60;
+      const approval = await waitForTransferApproval(
+        targetBaseUrl,
+        transferId,
+        () => cancelledTransfersRef.current.has(transferId),
+        60000
+      );
 
-      while (!approved && checkAttempts < maxAttempts) {
-        if (cancelledTransfersRef.current.has(transferId)) {
-          return;
-        }
-        await new Promise((r) => setTimeout(r, 1000));
-        if (cancelledTransfersRef.current.has(transferId)) {
-          return;
-        }
-        checkAttempts++;
-        const statusResponse = await checkTransferApproval(targetBaseUrl, transferId);
-        if (statusResponse.status === 'accepted') {
-          approved = true;
-          if (Array.isArray(statusResponse.acceptedFileNames) && statusResponse.acceptedFileNames.length > 0) {
-            filesToUpload = files.filter((f) => statusResponse.acceptedFileNames.includes(f.name));
-            transferState.totalBytes = filesToUpload.reduce((acc, f) => acc + (f.size || 0), 0);
-            transferState.filesCount = filesToUpload.length;
-            transferState.firstFileName = filesToUpload[0]?.name || 'ملفات';
-          }
-          break;
-        }
-        if (statusResponse.status === 'declined' || statusResponse.status === 'cancelled') {
-          playDeclinedSound();
-          setActiveTransfer({
-            ...transferState,
-            status: 'declined',
-          });
-          setTimeout(() => {
-            setActiveTransfer((curr) => (curr?.status === 'declined' ? null : curr));
-          }, 6000);
-          return;
-        }
+      if (cancelledTransfersRef.current.has(transferId)) {
+        return;
       }
 
-      if (!approved) {
+      if (approval.status === 'declined' || approval.status === 'cancelled') {
+        playDeclinedSound();
+        setActiveTransfer({
+          ...transferState,
+          status: 'declined',
+        });
+        setTimeout(() => {
+          setActiveTransfer((curr) => (curr?.status === 'declined' ? null : curr));
+        }, 6000);
+        return;
+      }
+
+      if (approval.status !== 'accepted') {
         setActiveTransfer({
           ...transferState,
           status: 'timeout',
@@ -1327,18 +1146,27 @@ export function FileFlyProvider({ children }) {
         return;
       }
 
-      // Filter by remaining files from activeTransferRef if sender cancelled any before approval
+      const getFileKey = (f) => f.relativePath || f.webkitRelativePath || f.name;
+
+      if (Array.isArray(approval.acceptedFileNames) && approval.acceptedFileNames.length > 0) {
+        const hasRelMatches = files.some((f) => approval.acceptedFileNames.includes(getFileKey(f)));
+        filesToUpload = files.filter((f) =>
+          hasRelMatches
+            ? approval.acceptedFileNames.includes(getFileKey(f))
+            : approval.acceptedFileNames.includes(f.name) || approval.acceptedFileNames.includes(getFileKey(f))
+        );
+      }
+
       const liveRemainingFiles = activeTransferRef.current?.files;
       if (Array.isArray(liveRemainingFiles) && liveRemainingFiles.length > 0) {
-        filesToUpload = filesToUpload.filter((f) => liveRemainingFiles.some((rf) => rf.name === f.name));
+        const remainingKeys = new Set(liveRemainingFiles.map(getFileKey));
+        filesToUpload = filesToUpload.filter((f) => remainingKeys.has(getFileKey(f)));
       }
 
       if (filesToUpload.length === 0) {
-        console.log('[FileFly] All outgoing files were cancelled by sender');
         return;
       }
 
-      // Step 3: Stream file upload for accepted files
       transferState.status = 'transferring';
       transferState.files = filesToUpload;
       transferState.filesCount = filesToUpload.length;
@@ -1381,6 +1209,8 @@ export function FileFlyProvider({ children }) {
 
           addHistoryRecord({
             id: transferId,
+            senderId: myDeviceRef.current?.id || null,
+            recipientId: peer.id || null,
             direction: 'outgoing',
             senderName: myDeviceRef.current?.name || 'جهازي',
             recipientName: peer.name,
@@ -1388,6 +1218,8 @@ export function FileFlyProvider({ children }) {
             filesCount: filesToUpload.length,
             firstFileName: filesToUpload[0]?.name || 'ملفات',
             totalBytes: filesToUpload.reduce((acc, f) => acc + (f.size || 0), 0),
+            fileExists: false,
+            isDeleted: false,
             completedAt: Date.now(),
           });
 
@@ -1424,15 +1256,12 @@ export function FileFlyProvider({ children }) {
     }
   };
 
-  // Safely dismiss completed or idle transfer modal locally without notifying server
-  const dismissActiveTransfer = () => {
+  const dismissActiveTransfer = useCallback(() => {
     setActiveTransfer(null);
-  };
+  }, []);
 
-  // Cancel in-progress transfer
   const cancelActiveTransfer = () => {
     const current = activeTransferRef.current || activeTransfer;
-    // If transfer is already completed, only dismiss locally; do not abort on server!
     if (current?.status === 'completed') {
       setActiveTransfer(null);
       return;
@@ -1449,14 +1278,12 @@ export function FileFlyProvider({ children }) {
     if (transferId) {
       cancelledTransfersRef.current.add(transferId);
 
-      // 1. Notify local/host server via WebSocket
       socketService.send('CANCEL_TRANSFER', {
         transferId,
         id: transferId,
         reason: 'User cancelled request',
       });
 
-      // 2. Notify target peer server via HTTP endpoint
       cancelTransferOnPeer(targetBaseUrl, transferId, 'User cancelled request');
     }
 
@@ -1471,14 +1298,16 @@ export function FileFlyProvider({ children }) {
     setActiveTransfer(null);
   };
 
-  // Remove single file from an outgoing transfer before recipient approves
-  const removeSenderFile = async (fileName) => {
+  const removeSenderFile = async (fileKey) => {
     const current = activeTransferRef.current;
     if (!current || !current.files || current.files.length === 0) return;
 
-    const remainingFiles = current.files.filter((f) => f.name !== fileName);
+    const getKey = (f) => f.relativePath || f.webkitRelativePath || f.name;
+    const hasExactKey = current.files.some((f) => getKey(f) === fileKey);
+    const remainingFiles = hasExactKey
+      ? current.files.filter((f) => getKey(f) !== fileKey)
+      : current.files.filter((f) => f.name !== fileKey);
     if (remainingFiles.length === 0) {
-      // If all files are cancelled, cancel the entire transfer
       cancelActiveTransfer();
       return;
     }
@@ -1496,20 +1325,18 @@ export function FileFlyProvider({ children }) {
     });
 
     if (current.id) {
-      // 1. Instantly notify server via WebSocket
       socketService.send('REMOVE_FILE_FROM_TRANSFER', {
         transferId: current.id,
-        fileName,
+        fileName: fileKey,
       });
 
-      // 2. Also send via HTTP endpoint for peer consistency
       try {
         const baseUrl = (current.targetBaseUrl || '').replace(/\/$/, '');
         const targetUrl = baseUrl ? `${baseUrl}/api/transfer/remove-file` : '/api/transfer/remove-file';
         await fetch(targetUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ transferId: current.id, fileName }),
+          body: JSON.stringify({ transferId: current.id, fileName: fileKey }),
         });
       } catch (e) {
         console.error('Failed to notify peer of removed file via HTTP:', e);
@@ -1517,18 +1344,15 @@ export function FileFlyProvider({ children }) {
     }
   };
 
-  // Open / Run Received File directly in Windows default program
   const openFile = async (itemOrTransfer) => {
     const transferId = itemOrTransfer?.id;
     const fileName = itemOrTransfer?.firstFileName || itemOrTransfer?.name;
     const savedPath = itemOrTransfer?.savedPath;
 
     if (isHostMachine) {
-      if (typeof window !== 'undefined' && window.fileflyDesktop && savedPath) {
-        if (window.fileflyDesktop.openFile) {
-          window.fileflyDesktop.openFile(savedPath);
-          return;
-        }
+      if (typeof window !== 'undefined' && window.fileflyDesktop?.openFile && savedPath) {
+        window.fileflyDesktop.openFile(savedPath);
+        return;
       }
       try {
         const res = await apiFetch('/api/open-file', {
@@ -1539,21 +1363,16 @@ export function FileFlyProvider({ children }) {
         if (!res.ok && transferId) {
           window.open(`${getServerBaseUrl()}/api/transfer/view/${transferId}/0`, '_blank');
         }
-      } catch (e) {
-        console.error('Failed to open file:', e);
+      } catch (_) {
         if (transferId) {
           window.open(`${getServerBaseUrl()}/api/transfer/view/${transferId}/0`, '_blank');
         }
       }
-    } else {
-      // On web/mobile client: open/stream the file directly in browser media viewer
-      if (transferId) {
-        window.open(`${getServerBaseUrl()}/api/transfer/view/${transferId}/0`, '_blank');
-      }
+    } else if (transferId) {
+      window.open(`${getServerBaseUrl()}/api/transfer/view/${transferId}/0`, '_blank');
     }
   };
 
-  // Open / Reveal Received File in OS File Explorer (Windows Explorer, Mac Finder)
   const openFolder = async (itemOrTransfer) => {
     const transferId = itemOrTransfer?.id;
     const fileName = itemOrTransfer?.firstFileName || itemOrTransfer?.name;
@@ -1581,15 +1400,23 @@ export function FileFlyProvider({ children }) {
       value={{
         myDevice,
         isOnline,
-        isMobileClient: typeof navigator !== 'undefined' && /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || ''),
+        isMobileClient:
+          typeof navigator !== 'undefined' && /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || ''),
         peers,
         history,
         setHistory,
+        mergeClientHistory,
         isScanning,
         isRadarActive,
         toggleRadar,
         activeTransfer,
         pendingIncomingRequest,
+        clipboardTargetPeer,
+        openClipboardModal,
+        closeClipboardModal,
+        sendTextToPeer,
+        incomingClipboard,
+        dismissIncomingClipboard,
         isQrModalOpen,
         isHistoryModalOpen,
         isRenameModalOpen,
@@ -1603,6 +1430,7 @@ export function FileFlyProvider({ children }) {
         installPwaApp,
         toggleVisibility,
         updateDeviceName,
+        updateDownloadsDir,
         refreshPeers,
         openFile,
         openFolder,

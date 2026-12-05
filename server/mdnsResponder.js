@@ -204,6 +204,22 @@ export class MdnsResponder {
     }
   }
 
+  refreshInterface(primaryIP = null) {
+    if (!this.socket || !this.isRunning) return;
+    const targetIP = primaryIP || getPrimaryLocalIP();
+    const allIps = getLocalIPAddresses();
+    for (const iface of allIps) {
+      try {
+        this.socket.addMembership(MDNS_MULTICAST_ADDR, iface.address);
+      } catch (_) {}
+    }
+    if (targetIP && targetIP !== '127.0.0.1') {
+      try {
+        this.socket.setMulticastInterface(targetIP);
+      } catch (_) {}
+    }
+  }
+
   stop() {
     this.isRunning = false;
     if (this.socket) {

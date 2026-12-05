@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import { useFileFly } from '../context/FileFlyContext.jsx';
+import { copyTextToClipboard } from '../utils/formatters.js';
 
 export default function QrCodeModal() {
   const { isQrModalOpen, setIsQrModalOpen, myDevice, peers, pendingIncomingRequest, apiFetch } = useFileFly();
@@ -103,22 +104,39 @@ export default function QrCodeModal() {
     }
   }, [pendingIncomingRequest, isQrModalOpen, setIsQrModalOpen]);
 
+  // Close on Escape key
+  useEffect(() => {
+    if (!isQrModalOpen) return;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setIsQrModalOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isQrModalOpen, setIsQrModalOpen]);
+
   if (!isQrModalOpen) return null;
 
   const currentUrl = qrData.url || `http://${myDevice.ip}:${myDevice.port || 53316}`;
   const activePort = qrData.port || myDevice.port || 53316;
   const shortUrl = `http://fly.local:${activePort}`;
 
-  const handleCopy = (text, key) => {
+  const handleCopy = async (text, key) => {
     if (text) {
-      navigator.clipboard.writeText(text);
-      setCopiedKey(key);
-      setTimeout(() => setCopiedKey(null), 2000);
+      const copied = await copyTextToClipboard(text);
+      if (copied) {
+        setCopiedKey(key);
+        setTimeout(() => setCopiedKey(null), 2000);
+      }
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/85 backdrop-blur-md overflow-y-auto">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/85 backdrop-blur-md overflow-y-auto"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) setIsQrModalOpen(false);
+      }}
+    >
       <div className="relative w-full max-w-sm rounded-2xl sm:rounded-3xl glass-panel p-5 sm:p-7 border border-sky-500/30 shadow-2xl animate-in fade-in zoom-in-95 duration-200 text-center overflow-hidden my-auto max-h-[92vh] overflow-y-auto">
         {/* Success Connection Overlay */}
         {justConnected && (

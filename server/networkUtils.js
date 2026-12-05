@@ -126,19 +126,36 @@ export function getLocalIPAddresses() {
 }
 
 /**
- * Gets the primary local IPv4 address
+ * Gets the primary local IPv4 address (prioritizing physical Wi-Fi/Ethernet over virtual adapters like WSL/Hyper-V/VMware)
  */
 export function getPrimaryLocalIP() {
   const ips = getLocalIPAddresses();
-  // Prefer Wi-Fi or Ethernet interfaces over virtual VPN adapters
-  const preferred = ips.find(
-    (item) =>
-      item.interface.toLowerCase().includes('wi-fi') ||
-      item.interface.toLowerCase().includes('wlan') ||
-      item.interface.toLowerCase().includes('ethernet')
-  );
+  if (ips.length === 0) return '127.0.0.1';
 
-  return preferred ? preferred.address : ips[0]?.address || '127.0.0.1';
+  const isVirtual = (name = '') =>
+    /vethernet|wsl|hyper-v|vmware|virtualbox|vbox|docker|tailscale|zerotier|hamachi|nordlynx|wireguard|tun\d*|tap\d*|bluetooth|loopback/i.test(
+      name
+    );
+
+  const physicalIps = ips.filter((item) => !isVirtual(item.interface));
+  const pool = physicalIps.length > 0 ? physicalIps : ips;
+
+  // Prefer Wi-Fi / Wireless first, then physical Ethernet, then first private LAN IP
+  const wifi = pool.find((item) => /wi-fi|wifi|wlan|wireless|en0/i.test(item.interface));
+  if (wifi) return wifi.address;
+
+  const ethernet = pool.find((item) => /(^|\b)ethernet|eth\d+/i.test(item.interface));
+  if (ethernet) return ethernet.address;
+
+  const lanPrivate = pool.find(
+    (item) =>
+      item.address.startsWith('192.168.') ||
+      item.address.startsWith('10.') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(item.address)
+  );
+  if (lanPrivate) return lanPrivate.address;
+
+  return pool[0]?.address || '127.0.0.1';
 }
 
 /**

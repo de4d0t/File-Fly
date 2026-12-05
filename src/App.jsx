@@ -8,8 +8,8 @@ import HistoryModal from './components/HistoryModal.jsx';
 import RenameModal from './components/RenameModal.jsx';
 import InstallModal from './components/InstallModal.jsx';
 import ServerOfflineModal from './components/ServerOfflineModal.jsx';
+import ClipboardModal from './components/ClipboardModal.jsx';
 import Footer from './components/Footer.jsx';
-import { useFileFly } from './context/FileFlyContext.jsx';
 
 class ErrorBoundary extends Component {
   constructor(props) {
@@ -31,8 +31,6 @@ class ErrorBoundary extends Component {
 }
 
 export default function App() {
-  const { myDevice, isOnline } = useFileFly();
-
   return (
     <div className="min-h-screen min-h-[100dvh] bg-slate-950 flex flex-col selection:bg-sky-500 selection:text-white">
       {/* Soft Ambient Top Glow */}
@@ -54,6 +52,7 @@ export default function App() {
         <HistoryModal />
         <RenameModal />
         <InstallModal />
+        <ClipboardModal />
         <ServerOfflineModal />
       </ErrorBoundary>
 
